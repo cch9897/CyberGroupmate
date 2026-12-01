@@ -154,6 +154,7 @@ export class AttentionAccumulator {
     private readonly maxBlockedBufferPerChat = 200;
     private readonly windowMs: number;
     private readonly maxWindowItems: number;
+    private onWake: (() => void) | null = null;
 
     constructor(
         private readonly globalState: GlobalState,
@@ -161,6 +162,25 @@ export class AttentionAccumulator {
     ) {
         this.windowMs = config?.windowMs ?? 5_000;
         this.maxWindowItems = config?.topN ?? 3;
+    }
+
+    /** 注册入队唤醒回调，供 MainAgentLoop 在窗口到期时立即触发 tick，避免盲等整个 pollInterval。 */
+    setOnWake(listener: (() => void) | null): void {
+        this.onWake = listener;
+    }
+
+    /**
+     * 计算距离下一次可 flush 的剩余毫秒数。
+     * 无待处理项返回 null；立即可 flush 返回 0。
+     */
+    getNextFlushDelayMs(now: number = Date.now()): number | null {
+        if (this.pending.length === 0 && this.signalPool.length === 0) {
+            return null;
+        }
+        if (this.pending.length > 0 && this.windowStartedAt !== null) {
+            return Math.max(0, this.windowMs - (now - this.windowStartedAt));
+        }
+        return 0;
     }
 
     restoreSignalPool(): void {
@@ -223,6 +243,7 @@ export class AttentionAccumulator {
             }
             this.signalPool.push(entry);
             this.persistSignalPool();
+            this.onWake?.();
             return;
         }
 
@@ -230,6 +251,7 @@ export class AttentionAccumulator {
         if (this.windowStartedAt === null) {
             this.windowStartedAt = entry.enqueuedAt;
         }
+        this.onWake?.();
     }
 
     requeue(item: AttentionItem): void {

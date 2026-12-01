@@ -23,6 +23,7 @@ import { validateCronMinInterval } from "../core/cron-matcher.js";
 import { isChatBlockedByFilter } from "../core/inbound-filter.js";
 import { createLogger } from "../core/logger.js";
 import { describeImage, ensureSupportedFormat } from "../core/vision-processor.js";
+import { polishOutboundAdapterArgs } from "../core/output-polisher.js";
 import {
     normalizeMentionTarget as normalizeOneBotMentionTarget,
     normalizeMentionTargets as normalizeOneBotMentionTargets,
@@ -37,7 +38,13 @@ import type { AttentionAccumulator } from "../accumulator/attention-accumulator.
 import type { PlatformAdapter } from "../adapter/platform-adapter.js";
 import { userGate } from "../adapter/user-gate.js";
 import { getTelegramMtcuteWriteTarget, TELEGRAM_MTCUTE_WRITE_METHODS } from "../core/telegram-mtcute-passthrough.js";
-import { getOneBotNapCatWriteTarget, isOneBotNapCatWriteAction, normalizeOneBotNapCatAction } from "../core/onebot-napcat-passthrough.js";
+import {
+    getOneBotNapCatReadPolicy,
+    getOneBotNapCatWriteTarget,
+    isOneBotNapCatWriteAction,
+    normalizeOneBotNapCatAction,
+    type OneBotNapCatReadPolicy,
+} from "../core/onebot-napcat-passthrough.js";
 import { timestampInputToIso } from "../core/timezone.js";
 import { resolveTodoDueAt } from "../core/todo-expiry.js";
 import { prefixedShortUuid } from "../core/ids.js";
@@ -211,6 +218,34 @@ function getFeishuReadTarget(method: string, args: unknown[]): string | undefine
         throw new Error("Feishu media ownership mismatch: chatId must match the encoded media reference");
     }
     return target;
+}
+
+function normalizeOneBotExplicitChatTarget(raw: unknown): string | undefined {
+    const text = String(raw ?? "").trim();
+    if (!text) return undefined;
+    if (text.startsWith("onebot:group:") || text.startsWith("onebot:private:")) return text;
+    if (text.startsWith("group:") || text.startsWith("private:")) return `onebot:${text}`;
+    return isValidCompositeChatId(text) ? text : `onebot:${text}`;
+}
+
+function getOneBotReadPolicy(method: string, args: unknown[]): OneBotNapCatReadPolicy | undefined {
+    if (method === "onebot.getHistory" || method === "qq.getHistory") {
+        return {
+            targetChatId: normalizeOneBotExplicitChatTarget(args[0]),
+            requireBoundChat: true,
+        };
+    }
+    if (method === "onebot.getChatMembers" || method === "qq.getChatMembers") {
+        return {
+            targetChatId: normalizeOneBotExplicitChatTarget(args[0]),
+            requireBoundChat: false,
+        };
+    }
+    const native = getOneBotNativeParams(method, args);
+    if (native) {
+        return getOneBotNapCatReadPolicy(native.action, native.params);
+    }
+    return undefined;
 }
 
 /**
@@ -537,22 +572,16 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         if (adapter.isChatMuted?.(ensureCompositeId(targetPlatform, intent.chatId))) return;
 
         const targetDelay = Math.max(cfg.minDelay, Math.min(cfg.maxDelay, intent.textLength * cfg.msPerChar));
-        let waitMs = targetDelay;
-
-        if (adapter.platform === "telegram") {
-            const targetChatId = ensureCompositeId("telegram", intent.chatId);
-            const lastSend = humanizedLastSendTimes.get(targetChatId) ?? 0;
-            waitMs = Math.max(0, targetDelay - (Date.now() - lastSend));
-        }
+        const targetChatId = ensureCompositeId(targetPlatform, intent.chatId);
+        const lastSend = humanizedLastSendTimes.get(targetChatId) ?? 0;
+        const waitMs = Math.max(0, targetDelay - (Date.now() - lastSend));
 
         const signal = getPendingMessageSignal(chatId);
         if (signal?.getPendingCount()) {
             throw new SendInterruptedError(intent);
         }
         if (waitMs <= 0) {
-            if (adapter.platform === "telegram") {
-                humanizedLastSendTimes.set(ensureCompositeId("telegram", intent.chatId), Date.now());
-            }
+            humanizedLastSendTimes.set(targetChatId, Date.now());
             return;
         }
 
@@ -569,9 +598,7 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         if (interrupted) {
             throw new SendInterruptedError(intent);
         }
-        if (adapter.platform === "telegram") {
-            humanizedLastSendTimes.set(ensureCompositeId("telegram", intent.chatId), Date.now());
-        }
+        humanizedLastSendTimes.set(targetChatId, Date.now());
     };
 
     return async (method: string, args: unknown[]) => {
@@ -590,6 +617,25 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                         throw new Error(`[Sandbox privacy] ${method} blocked: target chat is private.`);
                     }
                     if (target !== chatId) {
+                        throw new Error(
+                            `[Sandbox privacy] ${method} only allows reads from the bound chat (${chatId}); ` +
+                            "use memory or dispatch for cross-chat access."
+                        );
+                    }
+                }
+            }
+            if (adapter.platform === "onebot") {
+                const readPolicy = getOneBotReadPolicy(method, args);
+                if (readPolicy?.globalDiscovery) {
+                    throw new Error(
+                        `[Sandbox privacy] ${method} blocked: global recent-contact discovery may expose private chats.`
+                    );
+                }
+                if (readPolicy?.targetChatId) {
+                    if (isExplicitReadBlocked(readPolicy.targetChatId, policy())) {
+                        throw new Error(`[Sandbox privacy] ${method} blocked: target chat is private.`);
+                    }
+                    if (readPolicy.requireBoundChat && readPolicy.targetChatId !== chatId) {
                         throw new Error(
                             `[Sandbox privacy] ${method} only allows reads from the bound chat (${chatId}); ` +
                             "use memory or dispatch for cross-chat access."
@@ -638,8 +684,26 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                     );
                 }
             }
-            await applyInterruptibleHumanizedDelay(adapter, method, args);
-            return adapter.handleCall(method, args);
+            const polishResult = await polishOutboundAdapterArgs(adapter.platform, method, args, {
+                chatId: externalTarget ?? chatId,
+                memory,
+            });
+            const effectiveArgs = polishResult.args;
+            await applyInterruptibleHumanizedDelay(adapter, method, effectiveArgs);
+            const adapterResult = await adapter.handleCall(method, effectiveArgs);
+            if (
+                polishResult.changed
+                && polishResult.polishedText !== undefined
+                && adapterResult
+                && typeof adapterResult === "object"
+                && !Array.isArray(adapterResult)
+            ) {
+                return {
+                    ...(adapterResult as Record<string, unknown>),
+                    polishedText: polishResult.polishedText,
+                };
+            }
+            return adapterResult;
         }
 
         switch (method) {

@@ -247,7 +247,11 @@ export function createTelegramClientProxy(
                 return null;
             }
             const sent = hydrateTelegramMessage(await callTelegramHost("telegram.sendText", [chatId, text, opts]));
+            const actualText = sent && typeof sent === "object" && typeof (sent as { polishedText?: unknown }).polishedText === "string"
+                ? (sent as { polishedText: string }).polishedText
+                : plainText;
             recordSentIfDedupEnabled(String(chatId), plainText);
+            if (actualText !== plainText) recordSentIfDedupEnabled(String(chatId), actualText);
             env.emitOutput(formatTelegramAck("[Telegram] sendText ok", sent));
             // 发射 agent_message_sent 通知，供 SentMessageCollector 捕获
             env.notifyHost({
@@ -255,7 +259,7 @@ export function createTelegramClientProxy(
                 scene: "telegram",
                 chatId: String(chatId),
                 messageId: typeof sent === "object" && sent && "id" in sent ? (sent as { id?: unknown }).id : undefined,
-                text: plainText,
+                text: actualText,
                 replyToMessageId: opts?.replyTo,
                 timestamp: Date.now(),
             });

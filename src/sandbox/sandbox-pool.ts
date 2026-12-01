@@ -68,6 +68,8 @@ interface PoolEntry {
  */
 export class SandboxPool {
     private pool = new Map<string, PoolEntry>();
+    /** 并发 acquire(chatId) 去重，防止同时拉起多个重复 worker 子进程 */
+    private inFlight = new Map<string, Promise<Sandbox>>();
     private config: SandboxPoolConfig;
     private cleanupTimer: ReturnType<typeof setInterval> | null = null;
     private _skillGeneration = 0;
@@ -88,6 +90,11 @@ export class SandboxPool {
      * 如果 chatId 已有实例，复用它。否则创建新实例（可能淘汰 LRU）。
      */
     async acquire(chatId: string): Promise<Sandbox> {
+        const pendingStart = this.inFlight.get(chatId);
+        if (pendingStart) {
+            return pendingStart;
+        }
+
         // 复用已有实例
         const existing = this.pool.get(chatId);
         if (existing) {
@@ -118,37 +125,47 @@ export class SandboxPool {
             }
         }
 
-        // 检查是否达到上限
-        if (this.pool.size >= this.config.maxInstances) {
+        // 检查是否达到上限（含并发启动中的实例）
+        if (this.pool.size + this.inFlight.size >= this.config.maxInstances) {
             // 淘汰最久未使用的非活跃实例
             this.evictLRU();
         }
 
-        // 创建新实例（传入 chatId 用于 per-chat home 目录）
-        const sandbox = new Sandbox(
-            this.config.workDir,
-            chatId,
-            this.config.sandboxEnv,
-            this.config.hostOnlyKeys,
-        );
-        // 先注册 event listener 和 hostCallHandler（必须在 start() 之前，
-        // 因为 worker 初始化阶段 skill-loader 就会通过 IPC 发送 print 消息）
-        if (this.config.onAcquire) {
-            this.config.onAcquire(sandbox, chatId);
-        }
+        const startGeneration = this._skillGeneration;
+        const startPromise = (async () => {
+            // 创建新实例（传入 chatId 用于 per-chat home 目录）
+            const sandbox = new Sandbox(
+                this.config.workDir,
+                chatId,
+                this.config.sandboxEnv,
+                this.config.hostOnlyKeys,
+            );
+            // 先注册 event listener 和 hostCallHandler（必须在 start() 之前，
+            // 因为 worker 初始化阶段 skill-loader 就会通过 IPC 发送 print 消息）
+            if (this.config.onAcquire) {
+                this.config.onAcquire(sandbox, chatId);
+            }
 
-        await sandbox.start();
+            await sandbox.start();
 
-        this.pool.set(chatId, {
-            sandbox,
-            chatId,
-            lastUsedAt: Date.now(),
-            inUse: true,
-            skillGeneration: this._skillGeneration,
+            this.pool.set(chatId, {
+                sandbox,
+                chatId,
+                lastUsedAt: Date.now(),
+                inUse: true,
+                skillGeneration: startGeneration,
+            });
+
+            log.info("acquire: 创建新实例", { chatId, poolSize: this.pool.size });
+            return sandbox;
+        })().finally(() => {
+            if (this.inFlight.get(chatId) === startPromise) {
+                this.inFlight.delete(chatId);
+            }
         });
 
-        log.info("acquire: 创建新实例", { chatId, poolSize: this.pool.size });
-        return sandbox;
+        this.inFlight.set(chatId, startPromise);
+        return startPromise;
     }
 
     /**
@@ -167,6 +184,10 @@ export class SandboxPool {
      * 强制停止并移除指定 chatId 的 sandbox
      */
     async destroy(chatId: string): Promise<void> {
+        const pending = this.inFlight.get(chatId);
+        if (pending) {
+            await pending.catch(() => {});
+        }
         const entry = this.pool.get(chatId);
         if (entry) {
             await entry.sandbox.stop();
@@ -247,6 +268,10 @@ export class SandboxPool {
         if (this.cleanupTimer) {
             clearInterval(this.cleanupTimer);
             this.cleanupTimer = null;
+        }
+
+        if (this.inFlight.size > 0) {
+            await Promise.all([...this.inFlight.values()].map((p) => p.catch(() => {})));
         }
 
         const stopPromises: Promise<void>[] = [];

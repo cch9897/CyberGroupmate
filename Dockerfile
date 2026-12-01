@@ -4,7 +4,11 @@ FROM node:22-bookworm AS deps
 # 墙内 npm 源拉不动，改用 npmmirror 国内镜像
 ENV NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
 
-RUN apt-get update && \
+RUN sed -i \
+      -e 's|http://deb.debian.org/debian-security|https://mirrors.tuna.tsinghua.edu.cn/debian-security|g' \
+      -e 's|http://deb.debian.org/debian|https://mirrors.tuna.tsinghua.edu.cn/debian|g' \
+      /etc/apt/sources.list.d/debian.sources && \
+    apt-get -o Acquire::Retries=5 update && \
     apt-get install -y --no-install-recommends python3 make g++ && \
     rm -rf /var/lib/apt/lists/*
 RUN npm install -g pnpm@11.3.0
@@ -29,7 +33,12 @@ RUN pnpm run build
 FROM node:22-bookworm
 
 # 预装常用 CLI 工具（供 Agent bash 代码块使用）
-RUN apt-get update && \
+# 构建环境经代理访问 http://deb.debian.org 会 502/超时，改用清华 https 镜像
+RUN sed -i \
+      -e 's|http://deb.debian.org/debian-security|https://mirrors.tuna.tsinghua.edu.cn/debian-security|g' \
+      -e 's|http://deb.debian.org/debian|https://mirrors.tuna.tsinghua.edu.cn/debian|g' \
+      /etc/apt/sources.list.d/debian.sources && \
+    apt-get -o Acquire::Retries=5 update && \
     apt-get install -y --no-install-recommends \
     ffmpeg zip unzip wget curl jq imagemagick git ca-certificates \
     python3 python3-pip python3-venv python3-dev build-essential \

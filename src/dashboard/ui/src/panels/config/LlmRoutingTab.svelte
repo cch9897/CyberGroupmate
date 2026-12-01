@@ -22,11 +22,30 @@
     {#each ROUTING_COMPONENTS as comp}
       {@const assigned = getRoutingValue(comp.key)}
       <div class="routing-row">
-        <div class="routing-label">
+        <div class="routing-label flex items-center gap-2 flex-wrap">
           <span class="font-mono text-xs font-bold">{comp.key}</span>
-          <span class="text-xs opacity-40 ml-1">— {comp.desc}</span>
+          <span class="text-xs opacity-40">— {comp.desc}</span>
+          {#if comp.key === "polisher" && config.outputPolisher}
+            <label class="flex items-center gap-1 ml-auto cursor-pointer">
+              <input
+                type="checkbox"
+                class="toggle toggle-xs toggle-primary"
+                checked={config.outputPolisher.enabled === true}
+                on:change={(e) => {
+                  config.outputPolisher.enabled = e.target.checked;
+                  config = config;
+                }}
+              />
+              <span class="text-xs {config.outputPolisher.enabled ? 'text-success' : 'opacity-50'}">
+                {config.outputPolisher.enabled ? "已启用" : "已关闭"}
+              </span>
+            </label>
+          {/if}
         </div>
-        <div class="flex items-center gap-2 flex-wrap mt-1">
+        <div
+          class="flex items-center gap-2 flex-wrap mt-1"
+          class:opacity-50={comp.key === "polisher" && !config.outputPolisher?.enabled}
+        >
           {#each assigned as pn, idx (pn)}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div

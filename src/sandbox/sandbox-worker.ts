@@ -347,6 +347,27 @@ function safeStringifyCtx(): string {
 }
 
 /**
+ * 同步落盘 ctx（供节流定时器与 SIGTERM 退出路径共用）
+ */
+function flushCtxToDiskSync(): void {
+    if (ctxSaveTimer) {
+        clearTimeout(ctxSaveTimer);
+        ctxSaveTimer = null;
+    }
+    if (!CTX_PERSIST_PATH) return;
+    try {
+        const json = safeStringifyCtx();
+        if (json === lastSavedCtxJson) return; // 无变化
+        const dir = dirname(CTX_PERSIST_PATH);
+        if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+        writeFileSync(CTX_PERSIST_PATH, json, "utf-8");
+        lastSavedCtxJson = json;
+    } catch (err) {
+        process.stderr.write(`[sandbox-worker] ctx 保存失败: ${err}\n`);
+    }
+}
+
+/**
  * throttled 保存 ctx 到磁盘
  */
 function scheduleCtxSave(): void {
@@ -354,18 +375,14 @@ function scheduleCtxSave(): void {
     if (ctxSaveTimer) return; // 已有等待中的保存
     ctxSaveTimer = setTimeout(() => {
         ctxSaveTimer = null;
-        try {
-            const json = safeStringifyCtx();
-            if (json === lastSavedCtxJson) return; // 无变化
-            const dir = dirname(CTX_PERSIST_PATH);
-            if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-            writeFileSync(CTX_PERSIST_PATH, json, "utf-8");
-            lastSavedCtxJson = json;
-        } catch (err) {
-            process.stderr.write(`[sandbox-worker] ctx 保存失败: ${err}\n`);
-        }
+        flushCtxToDiskSync();
     }, CTX_SAVE_THROTTLE_MS);
 }
+
+process.on("SIGTERM", () => {
+    flushCtxToDiskSync();
+    process.exit(0);
+});
 
 // ─── IPC 通信 ───
 
@@ -472,11 +489,23 @@ function getWorkspace(): string {
 
 // ─── 代码执行 ───
 
+/** 当前活跃执行的守卫 ID 与动态 host 调用路由，防止逃逸异步调用在 executeCode 结束后触达宿主 API */
+let activeExecGuard = "";
+let currentGuardedCallHost: (method: string, args?: unknown[]) => Promise<unknown> = (method) => {
+    printToHost(`[⚠ 逃逸调用已拦截] ${method} — 代码执行已结束，该调用来自未被 await 的异步函数`);
+    return Promise.reject(new Error(
+        `Stale async call blocked: ${method}. 代码执行已结束，请确保所有异步函数都使用 await 调用。`
+    ));
+};
+
+function dispatchGuardedCallHost(method: string, args?: unknown[]): Promise<unknown> {
+    return currentGuardedCallHost(method, args);
+}
+
 async function executeCode(id: string, code: string, scopeId?: string): Promise<void> {
     const outputLines: string[] = [];
     const executionControl: { extendSteps: number; timeoutMs?: number } = { extendSteps: 0 };
     let activeNotebookScope: NotebookScopeState | null = null;
-    let activeExecGuard = "";
     const execGuardId = `exec_${id}`;
 
     const originalConsole = {
@@ -518,6 +547,7 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
             }
             return callHost(method, args);
         };
+        currentGuardedCallHost = guardedCallHost;
 
         const guardedNotifyHost = (event: Record<string, unknown>) => {
             if (activeExecGuard !== execGuardId) return; // 静默丢弃逃逸 notify
@@ -712,24 +742,33 @@ async function executeCode(id: string, code: string, scopeId?: string): Promise<
 
 // ─── 主循环 ───
 
+/** 串行化 execute / reset_scope，防止并发执行互相覆盖 console.* 与 activeExecGuard */
+let executionQueue: Promise<void> = Promise.resolve();
+
+function enqueueExecution(task: () => Promise<void>): void {
+    executionQueue = executionQueue.then(task, task);
+}
+
 const rl = createInterface({
     input: process.stdin,
     terminal: false,
 });
 
-rl.on("line", async (line: string) => {
+rl.on("line", (line: string) => {
     try {
         const msg: IncomingMessage = JSON.parse(line);
 
         if (msg.type === "execute") {
-            await executeCode(msg.id, msg.code, msg.scopeId);
+            enqueueExecution(() => executeCode(msg.id, msg.code, msg.scopeId));
         } else if (msg.type === "reset_scope") {
-            resetNotebookScope(msg.scopeId);
-            sendToHost({
-                type: "result",
-                id: msg.id,
-                output: "",
-                error: false,
+            enqueueExecution(async () => {
+                resetNotebookScope(msg.scopeId);
+                sendToHost({
+                    type: "result",
+                    id: msg.id,
+                    output: "",
+                    error: false,
+                });
             });
         } else if (msg.type === "input_response") {
             // 用户输入响应 — 唤醒等待中的 runtime.input()
@@ -789,31 +828,31 @@ async function initWorker(): Promise<void> {
         npmInstall: async (packages: string[]) => installDepsRuntime(packages),
     });
 
-    // 注入 Cron/Todo 回调（通过 callHost 代理到 Host）
-    setCronCallbacks({ callHost });
-    setTodoCallbacks({ callHost });
-    setVisionCallbacks({ callHost });
-    setMemoryCallbacks({ callHost });
-    setPrivacyCallbacks({ callHost });
-    setEmergencyCallbacks({ callHost });
-    setDispatchCallbacks({ callHost, getOutput: getExecutionOutput });
+    // 注入 Cron/Todo 等宿主回调（经由动态 guardedCallHost 代理到 Host，拦截逃逸异步调用）
+    setCronCallbacks({ callHost: dispatchGuardedCallHost });
+    setTodoCallbacks({ callHost: dispatchGuardedCallHost });
+    setVisionCallbacks({ callHost: dispatchGuardedCallHost });
+    setMemoryCallbacks({ callHost: dispatchGuardedCallHost });
+    setPrivacyCallbacks({ callHost: dispatchGuardedCallHost });
+    setEmergencyCallbacks({ callHost: dispatchGuardedCallHost });
+    setDispatchCallbacks({ callHost: dispatchGuardedCallHost, getOutput: getExecutionOutput });
 
     // 注入 Runtime 扩展回调（spawnPersistent, home, workspace, callHost）
     setRuntimeCallbacks({
         spawnPersistent: (name, code) => bgManager.spawnPersistent(name, code),
         getHome,
         getWorkspace,
-        callHost,
+        callHost: dispatchGuardedCallHost,
     });
 
     // 注入 Shell 回调（通过 callHost 代理到 Host PTY 管理器）
-    setShellCallbacks({ callHost });
+    setShellCallbacks({ callHost: dispatchGuardedCallHost });
 
     // 恢复持久化后台任务
     bgManager.restorePersistentTasks();
 
     // MCP 改为 Host 全局管理；worker 仅保留代理层
-    setMcpProxyCallbacks({ callHost });
+    setMcpProxyCallbacks({ callHost: dispatchGuardedCallHost });
 
     // 发送 ready 信号
     sendToHost({

@@ -63,11 +63,13 @@ export class MainAgentLoop {
 
     /** 循环状态 */
     private running = false;
+    private tickInProgress = false;
     private tickCount = 0;
     private lastTickAt: number = 0;
     private lastNonIdleActivityAt: number = Date.now();
     private lastProactiveIdleAt: number = 0;
     private timer: ReturnType<typeof setTimeout> | null = null;
+    private timerTargetAt: number = 0;
 
     /** Circuit Breaker — 主 LLM 不可用时暂停 attend */
     private circuitBreakerOpenUntil: number = 0;
@@ -128,6 +130,7 @@ export class MainAgentLoop {
     start(): void {
         if (this.running) return;
         this.running = true;
+        this.accumulator.setOnWake(() => this.nudge());
         log.info("start: 主循环启动", { pollInterval: this.config.pollInterval });
         this.scheduleNext();
     }
@@ -137,11 +140,31 @@ export class MainAgentLoop {
      */
     stop(): void {
         this.running = false;
+        this.accumulator.setOnWake(null);
         if (this.timer) {
             clearTimeout(this.timer);
             this.timer = null;
+            this.timerTargetAt = 0;
         }
         log.info("stop: 主循环停止", { tickCount: this.tickCount });
+    }
+
+    /**
+     * 事件驱动唤醒：当 Accumulator 收到新条目时，若下次窗口到期早于当前轮询定时器，
+     * 提前重排定时器，消除 5-10 秒轮询空等。
+     */
+    nudge(): void {
+        if (!this.running || this.tickInProgress) return;
+        const now = Date.now();
+        if (now < this.circuitBreakerOpenUntil) return;
+        const readyDelay = this.accumulator.getNextFlushDelayMs(now);
+        if (readyDelay === null) return;
+        const desiredDelay = Math.min(this.config.pollInterval, Math.max(10, readyDelay));
+        const desiredAt = now + desiredDelay;
+        if (this.timer && this.timerTargetAt > 0 && this.timerTargetAt <= desiredAt + 20) {
+            return;
+        }
+        this.scheduleNext(desiredDelay);
     }
 
     /**
@@ -422,7 +445,7 @@ export class MainAgentLoop {
         }
 
         if (this.globalState) {
-            this.globalState.save();
+            this.globalState.saveIfDirty();
         }
 
         log.debug("tick: 完成", {
@@ -651,16 +674,36 @@ export class MainAgentLoop {
 
     // ─── 内部方法 ───
 
-    private scheduleNext(): void {
+    private scheduleNext(delayMs?: number): void {
         if (!this.running) return;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+        const computedDelay = delayMs !== undefined
+            ? delayMs
+            : (() => {
+                const now = Date.now();
+                if (now < this.circuitBreakerOpenUntil) return this.config.pollInterval;
+                const readyDelay = this.accumulator.getNextFlushDelayMs(now);
+                return readyDelay === null
+                    ? this.config.pollInterval
+                    : Math.min(this.config.pollInterval, Math.max(10, readyDelay));
+            })();
+        this.timerTargetAt = Date.now() + computedDelay;
         this.timer = setTimeout(async () => {
+            this.timer = null;
+            this.timerTargetAt = 0;
+            this.tickInProgress = true;
             try {
                 await this.tick();
             } catch (err) {
                 log.error("tick 异常", { error: String(err) });
+            } finally {
+                this.tickInProgress = false;
             }
             this.scheduleNext();
-        }, this.config.pollInterval);
+        }, computedDelay);
         if (this.timer.unref) this.timer.unref();
     }
 }

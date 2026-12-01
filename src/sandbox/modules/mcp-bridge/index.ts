@@ -68,7 +68,11 @@ interface McpConnection {
     /** JSON-RPC 请求计数器 */
     requestId: number;
     /** stdio 待处理的 JSON-RPC 响应 */
-    pendingRequests?: Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
+    pendingRequests?: Map<number, {
+        resolve: (v: unknown) => void;
+        reject: (e: Error) => void;
+        timer: ReturnType<typeof setTimeout>;
+    }>;
     /** stdio 输出缓冲 */
     outputBuffer?: string;
     /** Streamable HTTP 会话 ID */
@@ -115,6 +119,7 @@ let cachedServerList: McpServerInfo[] = [];
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 const HTTP_ACCEPT = "application/json, text/event-stream";
 const SSE_CONTENT_TYPE = "text/event-stream";
+const MCP_REQUEST_TIMEOUT_MS = 30_000;
 
 // ─── 持久化 ───
 
@@ -217,6 +222,15 @@ function initializeParams(): Record<string, unknown> {
 
 // ─── JSON-RPC over stdio ───
 
+function rejectAllPendingRequests(conn: McpConnection, error: Error): void {
+    if (!conn.pendingRequests || conn.pendingRequests.size === 0) return;
+    for (const [, pending] of conn.pendingRequests) {
+        clearTimeout(pending.timer);
+        pending.reject(error);
+    }
+    conn.pendingRequests.clear();
+}
+
 function sendJsonRpcStdioRequest(conn: McpConnection, method: string, params?: unknown): Promise<unknown> {
     return new Promise((resolve, reject) => {
         if (!conn.process?.stdin?.writable) {
@@ -226,23 +240,42 @@ function sendJsonRpcStdioRequest(conn: McpConnection, method: string, params?: u
 
         const id = nextRequestId(conn);
         conn.pendingRequests ??= new Map();
-        conn.pendingRequests.set(id, { resolve, reject });
 
-        conn.process.stdin.write(
-            JSON.stringify({
-                jsonrpc: "2.0",
-                id,
-                method,
-                params: params ?? {},
-            }) + "\n"
-        );
-
-        setTimeout(() => {
+        const timer = setTimeout(() => {
             if (conn.pendingRequests?.has(id)) {
                 conn.pendingRequests.delete(id);
                 reject(new Error(`MCP call "${method}" timed out after 30s`));
             }
-        }, 30_000);
+        }, MCP_REQUEST_TIMEOUT_MS);
+        timer.unref?.();
+
+        conn.pendingRequests.set(id, { resolve, reject, timer });
+
+        try {
+            conn.process.stdin.write(
+                JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    method,
+                    params: params ?? {},
+                }) + "\n",
+                (err) => {
+                    if (err && conn.pendingRequests?.has(id)) {
+                        const pending = conn.pendingRequests.get(id)!;
+                        conn.pendingRequests.delete(id);
+                        clearTimeout(pending.timer);
+                        pending.reject(err);
+                    }
+                },
+            );
+        } catch (err) {
+            const pending = conn.pendingRequests.get(id);
+            if (pending) {
+                conn.pendingRequests.delete(id);
+                clearTimeout(pending.timer);
+                pending.reject(err instanceof Error ? err : new Error(String(err)));
+            }
+        }
     });
 }
 
@@ -275,6 +308,7 @@ function setupStdoutHandler(conn: McpConnection): void {
                 if (typeof msg.id === "number" && conn.pendingRequests?.has(msg.id)) {
                     const pending = conn.pendingRequests.get(msg.id)!;
                     conn.pendingRequests.delete(msg.id);
+                    clearTimeout(pending.timer);
                     if (msg.error) {
                         pending.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
                     } else {
@@ -462,6 +496,7 @@ async function postHttpMessage(conn: McpConnection, payload: JsonRpcMessage, opt
         method: "POST",
         headers: buildHttpHeaders(conn, { skipSessionId: options?.skipSessionId }),
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(MCP_REQUEST_TIMEOUT_MS),
     });
 }
 
@@ -544,6 +579,7 @@ async function closeHttpConnection(conn: McpConnection): Promise<void> {
         const response = await fetch(resolveHttpUrl(conn), {
             method: "DELETE",
             headers: buildHttpHeaders(conn, { includeContentType: false, accept: "application/json" }),
+            signal: AbortSignal.timeout(MCP_REQUEST_TIMEOUT_MS),
         });
         if (!response.ok && response.status !== 404 && response.status !== 405) {
             throw await buildHttpError(response);
@@ -604,9 +640,26 @@ async function connectServer(config: McpServerConfig): Promise<McpConnection> {
         conn.process = child;
         setupStdoutHandler(conn);
 
-        child.on("exit", (code) => {
-            process.stderr.write(`[mcp-bridge] MCP Server "${config.name}" exited (code ${code})\n`);
+        child.stdin?.on("error", (err) => {
+            process.stderr.write(`[mcp-bridge] MCP Server "${config.name}" stdin error: ${err}\n`);
+        });
+
+        child.on("error", (err) => {
+            process.stderr.write(`[mcp-bridge] MCP Server "${config.name}" process error: ${err}\n`);
             conn.process = undefined;
+            rejectAllPendingRequests(
+                conn,
+                new Error(`MCP Server "${config.name}" process error: ${err.message}`),
+            );
+        });
+
+        child.on("exit", (code, signal) => {
+            process.stderr.write(`[mcp-bridge] MCP Server "${config.name}" exited (code ${code}, signal ${signal})\n`);
+            conn.process = undefined;
+            rejectAllPendingRequests(
+                conn,
+                new Error(`MCP Server "${config.name}" exited (code=${code}, signal=${signal})`),
+            );
         });
 
         child.stderr?.on("data", (data: Buffer) => {
@@ -657,12 +710,7 @@ async function disconnectServer(name: string): Promise<void> {
         conn.process = undefined;
     }
 
-    if (conn.pendingRequests) {
-        for (const [, pending] of conn.pendingRequests) {
-            pending.reject(new Error("MCP Server disconnected"));
-        }
-        conn.pendingRequests.clear();
-    }
+    rejectAllPendingRequests(conn, new Error("MCP Server disconnected"));
 
     connections.delete(name);
     saveConnectionConfigs();

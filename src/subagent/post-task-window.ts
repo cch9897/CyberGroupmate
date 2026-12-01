@@ -37,7 +37,7 @@ import type { ImageCatalog } from "../core/image-catalog.js";
 const log = createLogger("post-task-window");
 
 const DEFAULT_WINDOW_MS = 120_000;
-const DEFAULT_FOLLOW_UP_CHECK_INTERVAL_MS = 5_000;
+const DEFAULT_FOLLOW_UP_CHECK_INTERVAL_MS = 2_000;
 const IDLE_RECHECK_MS = 2_000;
 const MIN_MAX_WINDOW_MS = 5 * 60_000;
 const FOLLOW_UP_CONTEXT_MESSAGE_LIMIT = 20;
@@ -77,6 +77,16 @@ export interface PostTaskSentMessage {
     timestamp: string;
 }
 
+export interface PostTaskReplyTarget {
+    sender?: string;
+    userId?: string;
+    text?: string;
+    mediaType?: string;
+    mediaInfo?: string;
+}
+
+export type PostTaskReplyLookup = (chatId: string, messageId: string) => PostTaskReplyTarget | null | undefined;
+
 export interface PostTaskFollowUpJudgeInput {
     chatId: string;
     chatTitle?: string;
@@ -86,6 +96,7 @@ export interface PostTaskFollowUpJudgeInput {
     callbacks: SubagentCallback[];
     messages: PostTaskReactionMessage[];
     stickerDescriptionLookup?: StickerDescriptionLookup;
+    replyLookup?: PostTaskReplyLookup;
     /** 图片下载函数（委托给 adapter）；存在时新批次消息中的图片会被识别/内联 */
     downloadFn?: DownloadFn;
     /** 媒体下载管理器（存在时将识别到的图片保存到磁盘） */
@@ -147,6 +158,8 @@ export interface PostTaskWindowManagerOptions {
     followUpJudge?: PostTaskFollowUpJudge | null;
     recentMessagesProvider?: PostTaskRecentMessagesProvider;
     stickerDescriptionLookup?: StickerDescriptionLookup;
+    /** 按 chatId + messageId 查询被回复消息详情（用于补全窗口外被回复消息的发送者与原文） */
+    replyLookup?: PostTaskReplyLookup;
     /** 按 chatId 解析图片下载函数；存在时 follow-up 判定会识别/内联新消息里的图片 */
     downloadFnProvider?: (chatId: string) => DownloadFn | undefined;
     /** 共享媒体下载管理器（将识别到的图片保存到磁盘） */
@@ -166,6 +179,7 @@ export class PostTaskWindowManager {
     private readonly followUpJudge: PostTaskFollowUpJudge | null;
     private readonly recentMessagesProvider?: PostTaskRecentMessagesProvider;
     private readonly stickerDescriptionLookup?: StickerDescriptionLookup;
+    private readonly replyLookup?: PostTaskReplyLookup;
     private readonly downloadFnProvider?: (chatId: string) => DownloadFn | undefined;
     private readonly mediaDownloader?: MediaDownloader;
     private readonly imageCatalog?: ImageCatalog;
@@ -182,6 +196,7 @@ export class PostTaskWindowManager {
         this.followUpJudge = options.followUpJudge === undefined ? judgePostTaskFollowUpWithLLM : options.followUpJudge;
         this.recentMessagesProvider = options.recentMessagesProvider;
         this.stickerDescriptionLookup = options.stickerDescriptionLookup;
+        this.replyLookup = options.replyLookup;
         this.downloadFnProvider = options.downloadFnProvider;
         this.mediaDownloader = options.mediaDownloader;
         this.imageCatalog = options.imageCatalog;
@@ -303,8 +318,19 @@ export class PostTaskWindowManager {
         this.windows.delete(chatId);
         if (window.timer) clearTimeout(window.timer);
         if (window.followUpTimer) clearTimeout(window.followUpTimer);
-        const callback = this.buildCallback(window);
         this.accumulator.unblock(chatId);
+
+        if (window.callbacks.length === 0) {
+            log.info("post-task window force flushed without callback; unblocked chat", {
+                chatId,
+                reason,
+                messages: window.messages.length,
+                durationMs: Date.now() - window.startedAtMs,
+            });
+            return true;
+        }
+
+        const callback = this.buildCallback(window);
         this.callbackQueue.enqueue(callback);
 
         log.info("post-task window force flushed", {
@@ -447,8 +473,23 @@ export class PostTaskWindowManager {
                 undeliveredMessages,
                 options.directReason,
                 options.classifierReason,
+                {
+                    chatId,
+                    sentMessages: window.sentMessages,
+                    windowMessages: window.messages,
+                    replyLookup: this.replyLookup,
+                    stickerDescriptionLookup: this.stickerDescriptionLookup,
+                },
             ),
-            continuationMessages: undeliveredMessages,
+            continuationMessages: enrichReactionMessagesReplyMetadata(
+                undeliveredMessages,
+                {
+                    chatId,
+                    sentMessages: window.sentMessages,
+                    windowMessages: window.messages,
+                    replyLookup: this.replyLookup,
+                },
+            ),
             continuationReason: options.directReason,
             continuationClassifierReason: options.classifierReason,
             skipRefreshTaskMessages: true,
@@ -531,6 +572,7 @@ export class PostTaskWindowManager {
                 callbacks: window.callbacks.slice(-3),
                 messages: candidates,
                 stickerDescriptionLookup: this.stickerDescriptionLookup,
+                replyLookup: this.replyLookup,
                 downloadFn: this.downloadFnProvider?.(chatId),
                 mediaDownloader: this.mediaDownloader,
                 imageCatalog: this.imageCatalog,
@@ -747,11 +789,105 @@ function toReactionMessage(
         isDirectAttention: options?.isDirectAttention,
         directReason: options?.directReason,
         replyToMessageId: event.replyToMessageId != null ? String(event.replyToMessageId) : undefined,
+        replyTo: typeof (event as { replyTo?: unknown }).replyTo === "string"
+            ? String((event as { replyTo?: string }).replyTo)
+            : undefined,
+        replyToUserId: typeof (event as { replyToUserId?: unknown }).replyToUserId === "string"
+            ? String((event as { replyToUserId?: string }).replyToUserId)
+            : undefined,
+        replyToText: typeof (event as { replyToText?: unknown }).replyToText === "string"
+            ? String((event as { replyToText?: string }).replyToText)
+            : undefined,
         mediaType: (event as { mediaInfo?: { type?: unknown } }).mediaInfo?.type != null
             ? String((event as { mediaInfo?: { type?: unknown } }).mediaInfo?.type)
             : undefined,
         mediaInfo: event.mediaInfo != null ? JSON.stringify(event.mediaInfo) : undefined,
     };
+}
+
+interface ReplyResolutionSource {
+    chatId: string;
+    sentMessages?: PostTaskSentMessage[];
+    windowMessages?: PostTaskReactionMessage[];
+    visibleMessages?: PostTaskReactionMessage[];
+    replyLookup?: PostTaskReplyLookup;
+}
+
+function resolvePostTaskReplyMetadata(
+    message: PostTaskReactionMessage,
+    source: ReplyResolutionSource,
+): { replyTo?: string; replyToUserId?: string; replyToText?: string } {
+    const replyId = message.replyToMessageId;
+    if (!replyId) return {};
+
+    const visibleHit = source.visibleMessages?.find((item) => item.messageId === replyId);
+    if (visibleHit) {
+        return {
+            replyTo: message.replyTo ?? visibleHit.sender,
+            replyToUserId: message.replyToUserId ?? visibleHit.userId,
+            // 目标已在可见上下文列表中时无需重复展开原文摘要
+            replyToText: undefined,
+        };
+    }
+
+    const windowHit = source.windowMessages?.find((item) => item.messageId === replyId);
+    if (windowHit) {
+        return {
+            replyTo: message.replyTo ?? windowHit.sender,
+            replyToUserId: message.replyToUserId ?? windowHit.userId,
+            replyToText: message.replyToText ?? (windowHit.text || (windowHit.mediaType ? `[${windowHit.mediaType}]` : undefined)),
+        };
+    }
+
+    const sentHit = source.sentMessages?.find((item) => item.messageId === replyId);
+    if (sentHit) {
+        const personaName = loadConfig().persona?.name ?? "agent";
+        return {
+            replyTo: message.replyTo ?? personaName,
+            replyToUserId: message.replyToUserId,
+            replyToText: message.replyToText ?? (sentHit.text || undefined),
+        };
+    }
+
+    if (source.replyLookup) {
+        try {
+            const lookedUp = source.replyLookup(source.chatId, replyId);
+            if (lookedUp) {
+                return {
+                    replyTo: message.replyTo ?? lookedUp.sender ?? lookedUp.userId ?? `msg#${replyId}`,
+                    replyToUserId: message.replyToUserId ?? lookedUp.userId,
+                    replyToText: message.replyToText ?? (lookedUp.text || (lookedUp.mediaType ? `[${lookedUp.mediaType}]` : undefined)),
+                };
+            }
+        } catch {
+            // ignore lookup error, fall back below
+        }
+    }
+
+    return {
+        replyTo: message.replyTo ?? `msg#${replyId}`,
+        replyToUserId: message.replyToUserId,
+        replyToText: message.replyToText,
+    };
+}
+
+function enrichReactionMessagesReplyMetadata(
+    messages: PostTaskReactionMessage[],
+    source: ReplyResolutionSource,
+): PostTaskReactionMessage[] {
+    return messages.map((message) => {
+        if (!message.replyToMessageId) return message;
+        const resolved = resolvePostTaskReplyMetadata(message, {
+            ...source,
+            visibleMessages: messages,
+        });
+        return {
+            ...message,
+            replyTo: resolved.replyTo,
+            replyToUserId: resolved.replyToUserId,
+            replyToText: resolved.replyToText,
+        };
+    });
 }
 
 function ensureWindowMessage(
@@ -787,8 +923,12 @@ function formatPostTaskContinuationPrompt(
     messages: PostTaskReactionMessage[],
     directReason: string,
     classifierReason?: string,
+    replyContext?: ReplyResolutionSource & { stickerDescriptionLookup?: StickerDescriptionLookup },
 ): string {
-    const lines = messages.map((message) => formatReactionMessageLine(message));
+    const enriched = replyContext
+        ? enrichReactionMessagesReplyMetadata(messages, replyContext)
+        : messages;
+    const lines = enriched.map((message) => formatReactionMessageLine(message, replyContext?.stickerDescriptionLookup));
     return [
         "[📩 新消息到达]",
         ...lines,
@@ -808,8 +948,10 @@ function formatReactionMessageLine(
         mentions: message.mentions,
         text: message.text,
         timestamp: message.timestamp,
-        replyTo: message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined,
+        replyTo: message.replyTo ?? (message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined),
+        replyToUserId: message.replyToUserId,
         replyToMsgId: message.replyToMessageId,
+        replyToText: message.replyToText,
         mediaType: message.mediaType,
         mediaInfo: message.mediaInfo,
     }, { includeMediaTags: true, stickerDescriptionLookup });
@@ -847,6 +989,7 @@ async function judgePostTaskFollowUpWithLLM(input: PostTaskFollowUpJudgeInput): 
     const response = await callLLMWithFallback(llmMessages, profiles, {
         caller: "post-task-followup",
         timeoutMs,
+        thinkingLevel: "none",
     });
     return parseFollowUpJudgeResult(response.content);
 }
@@ -941,19 +1084,34 @@ async function enrichFollowUpJudgeMessages(
     enrichConfig: PostTaskFollowUpEnrichConfig,
     options?: { processMedia?: boolean; imageParts?: ImagePart[] },
 ): Promise<string> {
-    const rawMessages = messages.map((message): RawMessage => ({
-        id: message.messageId,
-        sender: message.sender,
-        userId: message.userId,
-        mentions: message.mentions,
-        text: message.text,
-        timestamp: message.timestamp,
-        replyTo: message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined,
-        replyToMsgId: message.replyToMessageId,
-        mediaType: message.mediaType,
-        mediaInfo: message.mediaInfo,
-        chatId: input.chatId,
-    }));
+    const visibleMessages = [
+        ...(input.recentMessages?.slice(-FOLLOW_UP_CONTEXT_MESSAGE_LIMIT) ?? []),
+        ...input.messages,
+    ];
+    const rawMessages = messages.map((message): RawMessage => {
+        const resolved = resolvePostTaskReplyMetadata(message, {
+            chatId: input.chatId,
+            sentMessages: input.sentMessages,
+            windowMessages: input.messages,
+            visibleMessages,
+            replyLookup: input.replyLookup,
+        });
+        return {
+            id: message.messageId,
+            sender: message.sender,
+            userId: message.userId,
+            mentions: message.mentions,
+            text: message.text,
+            timestamp: message.timestamp,
+            replyTo: resolved.replyTo ?? (message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined),
+            replyToUserId: resolved.replyToUserId,
+            replyToMsgId: message.replyToMessageId,
+            replyToText: resolved.replyToText,
+            mediaType: message.mediaType,
+            mediaInfo: message.mediaInfo,
+            chatId: input.chatId,
+        };
+    });
     // 只有在配置了 downloadFn 且针对新批次消息时，才启用图片识别管线（识别 + 路径 A 内联）。
     // 上下文消息与无下载能力时保持轻量缓存格式化，避免下载所有历史图片。
     const enableMedia = Boolean(options?.processMedia && enrichConfig.downloadFn);

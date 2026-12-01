@@ -105,7 +105,7 @@ type MemoryEntityReader = Pick<MemoryStoreV2,
     | "listSessionDigests"
     | "searchAgentMemory"
     | "getTimeline"
->;
+> & Partial<Pick<MemoryStoreV2, "getProfilesForUser">>;
 
 
 const DEFAULT_SEARCH_LIMIT = 10;
@@ -188,8 +188,10 @@ export function createMemoryApi(memory: MemoryEntityReader) {
             const messagesLimit = clampLimit(options.messagesLimit, 8, MAX_SEARCH_LIMIT);
             const groupProfilesLimit = clampLimit(options.groupProfilesLimit, 8, MAX_SEARCH_LIMIT);
 
+            const groupModels = new Map(memory.listGroupModels().map((model) => [model.chatId, model]));
+
             return {
-                dossiers: matches.map((match) => buildPersonDossier(memory, match, {
+                dossiers: matches.map((match) => buildPersonDossier(memory, match, groupModels, {
                     factsLimit,
                     interactionsLimit,
                     topicsLimit,
@@ -467,6 +469,7 @@ function scoredIdentityToMatch(
 function buildPersonDossier(
     memory: MemoryEntityReader,
     match: MemoryIdentityMatch,
+    groupModels: Map<string, GroupModel>,
     limits: {
         factsLimit: number;
         interactionsLimit: number;
@@ -475,7 +478,6 @@ function buildPersonDossier(
         groupProfilesLimit: number;
     },
 ): MemoryPersonDossier {
-    const groupModels = new Map(memory.listGroupModels().map((model) => [model.chatId, model]));
     const groupProfiles = collectGroupProfiles(memory, match.identity.userId, groupModels, limits.groupProfilesLimit);
     const facts = memory.listCoreFacts({ subject: match.identity.userId, limit: limits.factsLimit }).items;
     const recentInteractions = memory.getRecentInteractions(undefined, match.identity.userId, limits.interactionsLimit);
@@ -502,14 +504,25 @@ function collectGroupProfiles(
     limit: number,
 ): MemoryDossierGroupProfile[] {
     const profiles: MemoryDossierGroupProfile[] = [];
-    for (const group of groupModels.values()) {
-        const profile = memory.getProfilesForChat(group.chatId).find((entry) => entry.userId === userId);
-        if (!profile) continue;
-        profiles.push({
-            ...profile,
-            chatTitle: group.chatTitle,
-            isDirectMessage: group.isDirectMessage,
-        });
+    if (typeof memory.getProfilesForUser === "function") {
+        for (const profile of memory.getProfilesForUser(userId)) {
+            const group = groupModels.get(profile.chatId);
+            profiles.push({
+                ...profile,
+                chatTitle: group?.chatTitle,
+                isDirectMessage: group?.isDirectMessage,
+            });
+        }
+    } else {
+        for (const group of groupModels.values()) {
+            const profile = memory.getProfilesForChat(group.chatId).find((entry) => entry.userId === userId);
+            if (!profile) continue;
+            profiles.push({
+                ...profile,
+                chatTitle: group.chatTitle,
+                isDirectMessage: group.isDirectMessage,
+            });
+        }
     }
 
     return profiles

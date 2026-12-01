@@ -23,7 +23,11 @@ export async function callAnthropic(
     const url = `${config.baseUrl.replace(/\/$/, "")}/messages`;
     const originKey = reasoningOriginKey(config, model);
 
-    const systemMsg = messages.find((m) => m.role === "system");
+    const systemText = messages
+        .filter((m) => m.role === "system")
+        .map((m) => m.content)
+        .filter(Boolean)
+        .join("\n\n");
     const nonSystemMsgs = messages.filter((m) => m.role !== "system");
 
     const headers: Record<string, string> = {
@@ -46,14 +50,14 @@ export async function callAnthropic(
             ];
             for (const img of m.imageParts) {
                 // Anthropic 需要 base64 source 格式
-                const dataMatch = img.url.match(/^data:([^;]+);base64,(.+)$/);
+                const dataMatch = img.url.match(/^data:([^;]+);base64,(.+)$/s);
                 if (dataMatch) {
                     parts.push({
                         type: "image",
                         source: {
                             type: "base64",
                             media_type: dataMatch[1],
-                            data: dataMatch[2],
+                            data: dataMatch[2].replace(/\s+/g, ""),
                         },
                     });
                 } else {
@@ -122,10 +126,10 @@ export async function callAnthropic(
         ...(config.extraBody ?? {}),
     };
 
-    if (systemMsg) {
+    if (systemText) {
         body.system = [{
             type: "text",
-            text: systemMsg.content,
+            text: systemText,
             cache_control: { type: "ephemeral" },
         }];
     }

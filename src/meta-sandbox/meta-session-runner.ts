@@ -12,6 +12,7 @@ const log = createLogger("meta-session");
 
 const DEFAULT_MAX_TURNS = 10;
 const DEFAULT_CODE_TIMEOUT_MS = 30_000;
+const MAX_META_OBSERVATION_CHARS = 24_576;
 const MAX_CONSECUTIVE_NO_CODE_RESPONSES = 3;
 const NO_CODE_HISTORY = "[Meta runner: this response contained neither runnable code nor <end_turn>; no action was executed in this turn. Original output is available in the LLM log.]";
 const END_TURN_MARKER = "<end_turn>";
@@ -219,7 +220,26 @@ export async function runMetaSession(
     const llmCaller = config.llmCaller ?? callLLMWithFallback;
     let firstNoCodeConfirmationPending = false;
     let consecutiveNoCodeResponses = 0;
+    let rollingCacheBreakpointMsg: ChatMessage | null = null;
     metaCancelRequested = false;
+
+    const updateRollingCacheBreakpoint = () => {
+        if (rollingCacheBreakpointMsg) {
+            delete rollingCacheBreakpointMsg.cacheBreakpoint;
+            rollingCacheBreakpointMsg = null;
+        }
+        let nonSystemBreakpoints = 0;
+        let lastNonSystem: ChatMessage | null = null;
+        for (const msg of messages) {
+            if (msg.role === "system") continue;
+            if (msg.cacheBreakpoint) nonSystemBreakpoints++;
+            lastNonSystem = msg;
+        }
+        if (lastNonSystem && !lastNonSystem.cacheBreakpoint && nonSystemBreakpoints < 3) {
+            lastNonSystem.cacheBreakpoint = true;
+            rollingCacheBreakpointMsg = lastNonSystem;
+        }
+    };
     sandbox.beginSession(sessionId);
     syncMetaCodeActState(sessionId, messages, turns, true);
 
@@ -266,11 +286,12 @@ export async function runMetaSession(
         }
 
         try {
+            updateRollingCacheBreakpoint();
             const response = await llmCaller(messages, llmConfigs, {
                 caller: "meta-session",
                 stop: [META_SANDBOX_OBSERVATION_MARKER],
                 timeoutMs: config.llmTimeoutMs,
-                ...(config.contextManifest ? { contextManifest: config.contextManifest } : {}),
+                ...(turn === 1 && config.contextManifest ? { contextManifest: config.contextManifest } : {}),
             });
             let assistantMessage = response.content.trim();
             let parsed = parseMetaResponse(assistantMessage);
@@ -474,7 +495,11 @@ export async function runMetaSession(
 }
 
 function formatObservation(output: string): string {
-    return `[MetaSandbox observation]\n${sanitizePromptTimestamps(output, "timestamp")}`;
+    const sanitized = sanitizePromptTimestamps(output, "timestamp");
+    const body = sanitized.length > MAX_META_OBSERVATION_CHARS
+        ? `${sanitized.slice(0, MAX_META_OBSERVATION_CHARS)}\n...[truncated, ${sanitized.length - MAX_META_OBSERVATION_CHARS} chars omitted]`
+        : sanitized;
+    return `[MetaSandbox observation]\n${body}`;
 }
 
 function buildAssistantHistoryContent(content: string): string {

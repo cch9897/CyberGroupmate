@@ -22,8 +22,58 @@ import { collectAdapterStatuses } from "./api-routes.js";
 
 /** 平台连接状态轮询间隔 */
 const ADAPTER_STATUS_POLL_MS = 3000;
+/** WebSocket 客户端 ping/pong 心跳间隔 */
+const WS_HEARTBEAT_INTERVAL_MS = 30_000;
+/** buildSnapshot() 短时缓存 TTL，避免高频轮询反复打爆 SQLite */
+const SNAPSHOT_CACHE_TTL_MS = 1_500;
+/** 防御性剥离残留的超大 base64 图片串阈值 */
+const MAX_INLINE_DATA_IMAGE_LEN = 256;
+const BASE64_DATA_IMAGE_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,[A-Za-z0-9+/=]{256,}/g;
 
 const log = createLogger("dashboard-bridge");
+
+function stripLargeBase64Images(text: string): string {
+    if (!text || !text.includes("data:image/")) return text;
+    return text.replace(BASE64_DATA_IMAGE_RE, (_match, mime: string) => `data:${mime};base64,[omitted]`);
+}
+
+function sanitizeMessageSummaries(
+    summaries: LLMCallEvent["messageSummaries"],
+): LLMCallEvent["messageSummaries"] {
+    if (!Array.isArray(summaries)) return [];
+    let changed = false;
+    const sanitized = summaries.map((m) => {
+        const contentPreview = stripLargeBase64Images(m.contentPreview);
+        let imageUrls = m.imageUrls;
+        let urlsChanged = false;
+        if (Array.isArray(m.imageUrls)) {
+            const nextUrls = m.imageUrls.map((url) => {
+                if (url.startsWith("data:image/") && url.length > MAX_INLINE_DATA_IMAGE_LEN) {
+                    const mimePart = url.split(";")[0];
+                    return `${mimePart};base64,[omitted]`;
+                }
+                return stripLargeBase64Images(url);
+            });
+            for (let i = 0; i < nextUrls.length; i++) {
+                if (nextUrls[i] !== m.imageUrls[i]) {
+                    urlsChanged = true;
+                    break;
+                }
+            }
+            if (urlsChanged) imageUrls = nextUrls;
+        }
+        if (contentPreview !== m.contentPreview || urlsChanged) {
+            changed = true;
+            return {
+                ...m,
+                contentPreview,
+                ...(imageUrls !== undefined ? { imageUrls } : {}),
+            };
+        }
+        return m;
+    });
+    return changed ? sanitized : summaries;
+}
 
 // ─── LLM Log 专用环形缓冲 ───
 
@@ -56,9 +106,10 @@ function getUsageTotalTokens(usage: LLMResponseEvent["usage"], provider: string)
 
 export class LLMLogBuffer {
     private buffer: LLMLogEntry[] = [];
+    private byCallId = new Map<string, LLMLogEntry>();
     private readonly maxSize: number;
 
-    constructor(maxSize = 2000) {
+    constructor(maxSize = 1000) {
         this.maxSize = maxSize;
     }
 
@@ -73,28 +124,36 @@ export class LLMLogBuffer {
             provider: data.provider,
             profileName: data.profileName,
             timestamp: data.timestamp,
-            messageSummaries: data.messageSummaries,
+            messageSummaries: sanitizeMessageSummaries(data.messageSummaries),
             contextManifest: data.contextManifest,
             response: null,
             retries: [],
         };
+        if (this.byCallId.has(entry.callId)) {
+            const existingIdx = this.buffer.findIndex((e) => e.callId === entry.callId);
+            if (existingIdx !== -1) this.buffer.splice(existingIdx, 1);
+        }
         this.buffer.unshift(entry);
+        this.byCallId.set(entry.callId, entry);
         if (this.buffer.length > this.maxSize) {
-            this.buffer.pop();
+            const evicted = this.buffer.pop();
+            if (evicted && this.byCallId.get(evicted.callId) === evicted) {
+                this.byCallId.delete(evicted.callId);
+            }
         }
     }
 
-    /** 关联响应到对应的调用记录 */
+    /** 关联响应到对应的调用记录（O(1) 索引查找） */
     addResponse(data: LLMResponseEvent): void {
-        const entry = this.buffer.find(e => e.callId === data.callId);
+        const entry = this.byCallId.get(data.callId);
         if (entry) {
             entry.response = data;
         }
     }
 
-    /** 关联重试到对应的调用记录 */
+    /** 关联重试到对应的调用记录（O(1) 索引查找） */
     addRetry(data: LLMRetryEvent): void {
-        const entry = this.buffer.find(e => e.callId === data.callId);
+        const entry = this.byCallId.get(data.callId);
         if (entry) {
             entry.retries.push(data);
         }
@@ -107,9 +166,9 @@ export class LLMLogBuffer {
         return { logs, total, hasMore: offset + limit < total };
     }
 
-    /** 获取单条 log */
+    /** 获取单条 log（O(1) 索引查找） */
     getByCallId(callId: string): LLMLogEntry | undefined {
-        return this.buffer.find(e => e.callId === callId);
+        return this.byCallId.get(callId);
     }
 
     /** 获取时间范围内的所有 log */
@@ -175,14 +234,21 @@ export class LLMLogBuffer {
 
 export class EventBridge {
     private clients = new Set<WebSocket>();
+    private aliveClients = new WeakSet<WebSocket>();
     private deps: DashboardDeps;
     /** 最近 NC 事件（环形缓冲，用于新连接回放） */
     private recentEvents: WsEvent[] = [];
     private maxRecent = 200;
-    /** LLM 日志专用缓冲（10000 条） */
-    readonly llmLogBuffer = new LLMLogBuffer(10000);
+    /** LLM 日志专用缓冲（1000 条） */
+    readonly llmLogBuffer = new LLMLogBuffer(1000);
     /** 上一次广播的 adapter 状态指纹（去重，避免每秒刷屏） */
     private lastAdapterFingerprint = "";
+    private adapterPollTimer: ReturnType<typeof setInterval> | null = null;
+    private subagentDiscoveryTimer: ReturnType<typeof setInterval> | null = null;
+    private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    private cleanups: Array<() => void> = [];
+    private snapshotCache: { value: Record<string, unknown>; expiresAt: number } | null = null;
+    private disposed = false;
 
     constructor(deps: DashboardDeps) {
         this.deps = deps;
@@ -192,6 +258,7 @@ export class EventBridge {
         this.hookRecordingPipelineEvents();
         this.hookContextEngine();
         this.hookAdapterConnectionPolling();
+        this.hookClientHeartbeat();
     }
 
     /**
@@ -199,7 +266,7 @@ export class EventBridge {
      * snapshot 只在建连时发一次，掉线/重连必须靠推送才能实时反映在 UI 上。
      */
     private hookAdapterConnectionPolling(): void {
-        const timer = setInterval(() => {
+        this.adapterPollTimer = setInterval(() => {
             if (this.clients.size === 0) return;
             const adapters = collectAdapterStatuses(this.deps);
             const fingerprint = JSON.stringify(adapters.map((a) =>
@@ -213,22 +280,76 @@ export class EventBridge {
                 data: { adapters },
             }, true);
         }, ADAPTER_STATUS_POLL_MS);
-        if (timer.unref) timer.unref();
+        if (this.adapterPollTimer.unref) this.adapterPollTimer.unref();
+    }
+
+    /** 定期 ping/pong 存活探针，清理半开/僵尸 WebSocket 连接 */
+    private hookClientHeartbeat(): void {
+        this.heartbeatTimer = setInterval(() => {
+            this.pruneAndPingClients();
+        }, WS_HEARTBEAT_INTERVAL_MS);
+        if (this.heartbeatTimer.unref) this.heartbeatTimer.unref();
+    }
+
+    /** 检查客户端 pong 响应并发送新一轮 ping（可被测试直接调用） */
+    pruneAndPingClients(): void {
+        for (const ws of [...this.clients]) {
+            if (!this.aliveClients.has(ws)) {
+                this.clients.delete(ws);
+                try {
+                    ws.terminate?.();
+                } catch {
+                    try { ws.close?.(); } catch { /* ignore */ }
+                }
+                continue;
+            }
+            this.aliveClients.delete(ws);
+            if (ws.readyState === ws.OPEN) {
+                try {
+                    ws.ping?.();
+                } catch {
+                    this.clients.delete(ws);
+                }
+            } else {
+                this.clients.delete(ws);
+            }
+        }
     }
 
     addClient(ws: WebSocket): void {
+        if (this.disposed) return;
         this.clients.add(ws);
+        this.aliveClients.add(ws);
+        ws.on("pong", () => {
+            this.aliveClients.add(ws);
+        });
+        ws.on("error", (err) => {
+            log.warn("WebSocket 客户端错误，已移除连接", { error: String(err) });
+            this.clients.delete(ws);
+            this.aliveClients.delete(ws);
+        });
+        ws.on("close", () => {
+            this.clients.delete(ws);
+            this.aliveClients.delete(ws);
+        });
         // 发送初始状态快照
         this.sendSnapshot(ws);
-        ws.on("close", () => this.clients.delete(ws));
     }
 
     /** 广播给所有客户端 */
     broadcast(event: WsEvent, skipRecentBuffer = false): void {
-        const payload = JSON.stringify(event);
-        for (const ws of this.clients) {
-            if (ws.readyState === ws.OPEN) {
-                ws.send(payload);
+        if (this.clients.size > 0) {
+            const payload = JSON.stringify(event);
+            for (const ws of this.clients) {
+                if (ws.readyState === ws.OPEN) {
+                    try {
+                        ws.send(payload);
+                    } catch (err) {
+                        log.debug("WebSocket 发送失败，移除客户端", { error: String(err) });
+                        this.clients.delete(ws);
+                        this.aliveClients.delete(ws);
+                    }
+                }
             }
         }
         // LLM 事件不存入通用环形缓冲（由专用 llmLogBuffer 管理）
@@ -240,9 +361,42 @@ export class EventBridge {
         }
     }
 
+    /** 释放所有定时器、事件监听器及客户端引用 */
+    dispose(): void {
+        if (this.disposed) return;
+        this.disposed = true;
+        if (this.adapterPollTimer) {
+            clearInterval(this.adapterPollTimer);
+            this.adapterPollTimer = null;
+        }
+        if (this.subagentDiscoveryTimer) {
+            clearInterval(this.subagentDiscoveryTimer);
+            this.subagentDiscoveryTimer = null;
+        }
+        if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = null;
+        }
+        for (const cleanup of this.cleanups) {
+            try {
+                cleanup();
+            } catch { /* ignore */ }
+        }
+        this.cleanups = [];
+        for (const ws of this.clients) {
+            try {
+                ws.terminate?.();
+            } catch {
+                try { ws.close?.(); } catch { /* ignore */ }
+            }
+        }
+        this.clients.clear();
+        this.snapshotCache = null;
+    }
+
     private hookNC(): void {
         // NC 消息事件 + Adapter 状态事件
-        this.deps.nc.onPush(event => {
+        const off = this.deps.nc.onPush(event => {
             const type = String(event.type ?? "");
 
             // Adapter 状态广播到 dashboard
@@ -279,6 +433,7 @@ export class EventBridge {
                 },
             });
         });
+        if (typeof off === "function") this.cleanups.push(off);
     }
 
     /** 订阅 LLM 事件并广播到 WebSocket */
@@ -288,7 +443,7 @@ export class EventBridge {
         /** callId → provider 映射（用于在 response 中还原 token 语义） */
         const callIdToProvider = new Map<string, string>();
 
-        llmEvents.on("llm:call", (data: LLMCallEvent) => {
+        const onCall = (data: LLMCallEvent) => {
             callIdToModel.set(data.callId, data.model);
             callIdToProvider.set(data.callId, data.provider);
             // 存入专用缓冲
@@ -298,9 +453,9 @@ export class EventBridge {
                 timestamp: data.timestamp,
                 data,
             }, /* skipLLMBuffer */ true);
-        });
+        };
 
-        llmEvents.on("llm:response", (data: LLMResponseEvent) => {
+        const onResponse = (data: LLMResponseEvent) => {
             // 存入专用缓冲
             this.llmLogBuffer.addResponse(data);
             this.broadcast({
@@ -317,9 +472,9 @@ export class EventBridge {
             if (data.usage && !data.error) {
                 this.deps.tokenStats.record(model, data.caller ?? "unknown", data.usage, provider);
             }
-        });
+        };
 
-        llmEvents.on("llm:retry", (data: LLMRetryEvent) => {
+        const onRetry = (data: LLMRetryEvent) => {
             // 存入专用缓冲
             this.llmLogBuffer.addRetry(data);
             this.broadcast({
@@ -327,6 +482,17 @@ export class EventBridge {
                 timestamp: data.timestamp,
                 data,
             }, /* skipLLMBuffer */ true);
+        };
+
+        llmEvents.on("llm:call", onCall);
+        llmEvents.on("llm:response", onResponse);
+        llmEvents.on("llm:retry", onRetry);
+        this.cleanups.push(() => {
+            llmEvents.off("llm:call", onCall);
+            llmEvents.off("llm:response", onResponse);
+            llmEvents.off("llm:retry", onRetry);
+            callIdToModel.clear();
+            callIdToProvider.clear();
         });
     }
 
@@ -349,24 +515,28 @@ export class EventBridge {
 
     /** 订阅 CodeAct 进度事件并广播到 WebSocket */
     private hookCodeActEvents(): void {
-        codeActEvents.on("codeact:progress", (data: CodeActProgressEvent) => {
+        const onProgress = (data: CodeActProgressEvent) => {
             this.broadcast({
                 type: "codeact:progress",
                 timestamp: data.timestamp,
                 data,
             });
-        });
+        };
+        codeActEvents.on("codeact:progress", onProgress);
+        this.cleanups.push(() => codeActEvents.off("codeact:progress", onProgress));
     }
 
     /** 订阅 ContextEngine manifest 事件并广播到 WebSocket */
     private hookContextEngine(): void {
-        contextEvents.on("context:manifest", (manifest: ContextManifest) => {
+        const onManifest = (manifest: ContextManifest) => {
             this.broadcast({
                 type: "context:manifest",
                 timestamp: manifest.timestamp,
                 data: manifest,
             });
-        });
+        };
+        contextEvents.on("context:manifest", onManifest);
+        this.cleanups.push(() => contextEvents.off("context:manifest", onManifest));
     }
 
     /** 订阅 Recording Pipeline 事件并广播到 WebSocket */
@@ -380,15 +550,15 @@ export class EventBridge {
             if (!pipeline) return;
             hooked.add(sub.chatId);
 
-            pipeline.on("flush:start", (messageCount: number) => {
+            const onFlushStart = (messageCount: number) => {
                 this.broadcast({
                     type: "recording:flush-start",
                     timestamp: new Date().toISOString(),
                     data: { chatId: sub.chatId, messageCount },
                 });
-            });
+            };
 
-            pipeline.on("flush:complete", (topics: any[]) => {
+            const onFlushComplete = (topics: any[]) => {
                 this.broadcast({
                     type: "recording:flush-complete",
                     timestamp: new Date().toISOString(),
@@ -403,17 +573,17 @@ export class EventBridge {
                         })),
                     },
                 });
-            });
+            };
 
-            pipeline.on("flush:error", (error: Error) => {
+            const onFlushError = (error: Error) => {
                 this.broadcast({
                     type: "recording:flush-error",
                     timestamp: new Date().toISOString(),
                     data: { chatId: sub.chatId, error: error instanceof Error ? error.message : String(error) },
                 });
-            });
+            };
 
-            pipeline.on("topics:signaled", (signals: Array<any>) => {
+            const onTopicsSignaled = (signals: Array<any>) => {
                 for (const signal of signals) {
                     this.broadcast({
                         type: "recording:topics-signaled",
@@ -428,6 +598,17 @@ export class EventBridge {
                         },
                     });
                 }
+            };
+
+            pipeline.on("flush:start", onFlushStart);
+            pipeline.on("flush:complete", onFlushComplete);
+            pipeline.on("flush:error", onFlushError);
+            pipeline.on("topics:signaled", onTopicsSignaled);
+            this.cleanups.push(() => {
+                pipeline.off?.("flush:start", onFlushStart);
+                pipeline.off?.("flush:complete", onFlushComplete);
+                pipeline.off?.("flush:error", onFlushError);
+                pipeline.off?.("topics:signaled", onTopicsSignaled);
             });
         };
 
@@ -437,11 +618,12 @@ export class EventBridge {
         }
 
         // 定期检查新加入的 subagent
-        setInterval(() => {
+        this.subagentDiscoveryTimer = setInterval(() => {
             for (const sub of this.deps.subagentManager.getAllSubagents()) {
                 hookSubagent(sub);
             }
         }, 10000);
+        if (this.subagentDiscoveryTimer.unref) this.subagentDiscoveryTimer.unref();
     }
 
     /** 发送当前系统全状态快照 */
@@ -466,7 +648,16 @@ export class EventBridge {
         }
     }
 
-    buildSnapshot(): Record<string, unknown> {
+    invalidateSnapshotCache(): void {
+        this.snapshotCache = null;
+    }
+
+    buildSnapshot(options?: { force?: boolean }): Record<string, unknown> {
+        const now = Date.now();
+        if (!options?.force && this.snapshotCache && now < this.snapshotCache.expiresAt) {
+            return this.snapshotCache.value;
+        }
+
         const { subagentManager, accumulator, q5, mainLoop, globalState, sandboxPool } = this.deps;
         const chatFilter = loadConfig().chatFilter;
 
@@ -538,7 +729,7 @@ export class EventBridge {
         const metaCodeAct = getMetaCodeActState();
         const metaHistoryStatus = getMetaHistoryWindowStatus(globalState.getMetaSessionHistory());
 
-        return {
+        const snapshot: Record<string, unknown> = {
             groups,
             metaCodeAct: {
                 chatId: metaCodeAct.chatId,
@@ -559,5 +750,11 @@ export class EventBridge {
             },
             tokenPricing: this.deps.tokenStats.getPricing() ?? {},
         };
+
+        this.snapshotCache = {
+            value: snapshot,
+            expiresAt: Date.now() + SNAPSHOT_CACHE_TTL_MS,
+        };
+        return snapshot;
     }
 }

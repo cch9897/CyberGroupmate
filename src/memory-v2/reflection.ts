@@ -15,14 +15,15 @@
 
 import { groundedIdentityUpdate } from "./identity-evidence.js";
 import { createLogger } from "../core/logger.js";
-import { getPlatform, ensureCompositeId, getRawId, getGroupModelKey } from "../core/chat-id.js";
+import { getPlatform, ensureCompositeId, getRawId, safeGroupModelKey } from "../core/chat-id.js";
 import { callLLMWithFallback, type LLMConfig, type ChatMessage } from "../core/llm.js";
 import { resolveComponentTimeout } from "../core/config.js";
 import { formatMessages, type RawMessage } from "../core/message-enricher.js";
 
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { loadPromptFile, registerCacheClear } from "../core/prompt-loader.js";
+import { loadPromptFile, hasOverride, registerCacheClear } from "../core/prompt-loader.js";
+import { renderTemplate } from "../context-engine/template-engine.js";
 import type {
     TopicNode,
     PersonProfile,
@@ -244,7 +245,9 @@ export async function runReflection(
     log.info("Reflection 开始", { chatId });
 
     // ── Step 1: 数据收集 ──
-    const groupModel = memory.getGroupModel(chatId);
+    const groupModelKey = safeGroupModelKey(chatId);
+    const groupModel = memory.getGroupModel(groupModelKey)
+        ?? (groupModelKey !== chatId ? memory.getGroupModel(chatId) : null);
     const since = groupModel?.lastReflectedAt ?? "1970-01-01T00:00:00.000Z";
 
     const topics = memory.getTopicsSince(chatId, since);
@@ -355,161 +358,228 @@ export async function runReflection(
     });
     const personUpdates: ReflectionResult["personUpdates"] = [];
     const newCoreFacts: string[] = [];
-
-    // 4a′. 更新 person_identities（displayName/aliases 变化）
-    if (llmOutput.identityUpdates?.length) {
-        for (const iu of llmOutput.identityUpdates) {
-            if (typeof iu.userId !== "string" || !Array.isArray(iu.sourceMessageIds)) continue;
-            const compositeUid = ensureCompositeId(getPlatform(chatId), iu.userId);
-            const sourceIds = iu.sourceMessageIds.filter((id): id is string => typeof id === "string").slice(0, 20);
-            const evidence = memory.getMessagesByIds(chatId, sourceIds);
-            const idData = groundedIdentityUpdate(compositeUid, iu, evidence, memory.getPersonIdentity(compositeUid)?.aliases);
-            if (Object.keys(idData).length > 0) {
-                memory.upsertPersonIdentity(compositeUid, idData);
-                log.debug("Reflection 4a′: 更新身份信息", { userId: compositeUid, ...idData });
-            }
-        }
-    }
-
-    // 4a-global. 写入跨群全局画像（同一个人在不同 chat 共享的长期认知）
-    if (llmOutput.globalPersonUpdates?.length) {
-        for (const gu of llmOutput.globalPersonUpdates) {
-            const compositeUid = ensureCompositeId(getPlatform(chatId), gu.userId);
-            const existing = memory.getPersonProfile(compositeUid);
-            const updateData = mergeGlobalPersonProfile(existing, gu, chatId, startTime);
-            memory.upsertPersonProfile(compositeUid, updateData);
-            log.debug("Reflection 4a-global: 写入全局画像", {
-                userId: compositeUid,
-                fields: Object.keys(updateData),
-            });
-        }
-    }
-
-    // 4a. 写入画像增量（不再直接使用 LLM 的 dunbarTier，改由 affinityScore 驱动）
-    for (const pu of llmOutput.personUpdates) {
-        const updateData: Partial<PersonGroupProfile> = {};
-        const changes: string[] = [];
-
-        if (pu.traits?.length) { updateData.traits = pu.traits; changes.push(`traits=[${pu.traits.join(",")}]`); }
-        if (pu.interests?.length) { updateData.interests = pu.interests; changes.push(`interests=[${pu.interests.join(",")}]`); }
-        if (pu.communicationStyle) { updateData.communicationStyle = pu.communicationStyle; changes.push(`style=${pu.communicationStyle}`); }
-        if (pu.relationToAgent) { updateData.relationToAgent = pu.relationToAgent; changes.push(`relation=${pu.relationToAgent}`); }
-        if (pu.dunbarReason) { updateData.dunbarReason = pu.dunbarReason; }
-        // 注意：不再写入 pu.dunbarTier，由 computeAffinityScores 统一计算
-
-        if (changes.length > 0) {
-            const compositeUid = ensureCompositeId(getPlatform(chatId), pu.userId);
-            memory.upsertPersonGroupProfile(compositeUid, chatId, updateData);
-            log.debug("Reflection 4a: 写入画像增量", { userId: compositeUid, changes: changes.join("; ") });
-            personUpdates.push({
-                userId: pu.userId,
-                chatId,
-                changes: changes.join("; "),
-            });
-        }
-    }
-
-    const qualityMap = new Map<string, InteractionQuality | undefined>();
-    for (const pu of llmOutput.personUpdates) {
-        if (pu.interactionQuality) {
-            const compositeUid = ensureCompositeId(getPlatform(chatId), pu.userId);
-            qualityMap.set(compositeUid, pu.interactionQuality);
-        }
-    }
-
-    // 4a-score. 亲和度评分：计算 affinityScore 并派生 dunbarTier
-    {
-        const updatedProfiles = memory.getProfilesForChat(chatId);
-        const scores = computeAffinityScores(updatedProfiles, stats, qualityMap, isDirectMessage, memory, chatId);
-        for (const [userId, { score, tier }] of scores) {
-            memory.upsertPersonGroupProfile(userId, chatId, {
-                affinityScore: score,
-                dunbarTier: tier,
-            });
-            log.debug("Reflection 4a-score: 亲和度评分", { userId, score, tier });
-        }
-    }
-
-    // 4a″. 将本次 interactions/LLM relationshipEvents 转为带证据的 recentEpisodes
-    const relationshipEpisodes = buildRelationshipEpisodes({
-        chatId,
-        interactions,
-        topics,
-        memory,
-        qualityMap,
-        relationshipEvents: llmOutput.relationshipEvents ?? [],
-    });
-    if (relationshipEpisodes.length > 0) {
-        const latestProfiles = memory.getProfilesForChat(chatId);
-        const profilesByUserId = new Map(latestProfiles.map(p => [p.userId, p]));
-        const episodesByUser = new Map<string, InteractionEpisode[]>();
-        for (const ep of relationshipEpisodes) {
-            if (!ep.userId || ep.userId === "agent") continue;
-            const arr = episodesByUser.get(ep.userId) ?? [];
-            arr.push(ep);
-            episodesByUser.set(ep.userId, arr);
-        }
-        for (const [userId, userEpisodes] of episodesByUser) {
-            const profile = profilesByUserId.get(userId);
-            if (!profile) continue;
-            const existing = profile.recentEpisodes ?? [];
-            const existingIds = new Set(existing.map(e => e.id));
-            const newEpisodes = userEpisodes.filter(ep => !existingIds.has(ep.id));
-            if (newEpisodes.length > 0) {
-                memory.upsertPersonGroupProfile(userId, chatId, {
-                    recentEpisodes: [...existing, ...newEpisodes],
-                });
-                log.debug("Reflection 4a″: 写入 richer recentEpisodes", {
-                    userId, count: newEpisodes.length, total: existing.length + newEpisodes.length,
-                });
-            }
-        }
-    }
-
-    // 4b. 事实更新（支持新增/修改/删除）
-    const newFactsForEmbedding: Array<{ index: number; text: string }> = [];
-    for (let i = 0; i < llmOutput.factUpdates.length; i++) {
-        const fact = llmOutput.factUpdates[i];
-        if (fact.action === "delete" && fact.id) {
-            // 删除已有 fact
-            const deleted = memory.deleteFact(fact.id);
-            log.debug("Reflection 4b: 删除事实", { id: fact.id, deleted });
-            continue;
-        }
-        if (fact.id) {
-            // 更新已有 fact
-            memory.updateFact(fact.id, {
-                content: fact.content,
-                category: fact.category,
-                ...buildFactProvenance(fact, topics, interactions, chatId, groupModel, isDirectMessage, chatIsPrivate, startTime),
-            });
-            newCoreFacts.push(`[updated] ${fact.content}`);
-            log.debug("Reflection 4b: 更新事实", { id: fact.id, subject: fact.subject });
-        } else {
-            // 新增 fact（稍后生成 embedding）
-            // 确保 subject 是 composite ID（防止 LLM 写入显示名）
-            const resolvedSubject = ensureCompositeId(getPlatform(chatId), fact.subject);
-            fact.subject = resolvedSubject;
-            newFactsForEmbedding.push({ index: i, text: `${resolvedSubject}: ${fact.content}` });
-        }
-    }
-    // 新增 facts：先落盘（不带 embedding），向量异步后台补齐——不阻塞 reflection。
     const embCfg = memory.getEmbeddingConfig();
     const storedForEmbed: Array<{ id: string; text: string }> = [];
-    for (let ei = 0; ei < newFactsForEmbedding.length; ei++) {
-        const fact = llmOutput.factUpdates[newFactsForEmbedding[ei].index];
-        const fid = memory.storeFact(
-            fact.subject, fact.content, fact.category, `reflection:${chatId}`,
-            undefined,
-            undefined, // embedding 异步补（见下）
-            undefined,
-            buildFactProvenance(fact, topics, interactions, chatId, groupModel, isDirectMessage, chatIsPrivate, startTime),
-        );
-        if (embCfg) storedForEmbed.push({ id: fid, text: newFactsForEmbedding[ei].text });
-        newCoreFacts.push(fact.content);
-        log.debug("Reflection 4b: 新增事实", { subject: fact.subject, category: fact.category });
-    }
-    // 异步补 embedding（fire-and-forget；事实已落盘，向量后台补齐）
+    const gu = llmOutput.groupUpdates;
+
+    // 同步写路径（4a′–4c）合入单事务，减少逐条 fsync 与中途部分写入
+    memory.runInTransaction(() => {
+        // 4a′. 更新 person_identities（displayName/aliases 变化）
+        if (llmOutput.identityUpdates?.length) {
+            for (const iu of llmOutput.identityUpdates) {
+                if (typeof iu.userId !== "string" || !Array.isArray(iu.sourceMessageIds)) continue;
+                const compositeUid = ensureCompositeId(getPlatform(chatId), iu.userId);
+                const sourceIds = iu.sourceMessageIds.filter((id): id is string => typeof id === "string").slice(0, 20);
+                const evidence = memory.getMessagesByIds(chatId, sourceIds);
+                const idData = groundedIdentityUpdate(compositeUid, iu, evidence, memory.getPersonIdentity(compositeUid)?.aliases);
+                if (Object.keys(idData).length > 0) {
+                    memory.upsertPersonIdentity(compositeUid, idData);
+                    log.debug("Reflection 4a′: 更新身份信息", { userId: compositeUid, ...idData });
+                }
+            }
+        }
+
+        // 4a-global. 写入跨群全局画像（同一个人在不同 chat 共享的长期认知）
+        if (llmOutput.globalPersonUpdates?.length) {
+            for (const guItem of llmOutput.globalPersonUpdates) {
+                const compositeUid = ensureCompositeId(getPlatform(chatId), guItem.userId);
+                const existing = memory.getPersonProfile(compositeUid);
+                const updateData = mergeGlobalPersonProfile(existing, guItem, chatId, startTime);
+                memory.upsertPersonProfile(compositeUid, updateData);
+                log.debug("Reflection 4a-global: 写入全局画像", {
+                    userId: compositeUid,
+                    fields: Object.keys(updateData),
+                });
+            }
+        }
+
+        // 4a. 写入画像增量（不再直接使用 LLM 的 dunbarTier，改由 affinityScore 驱动）
+        for (const pu of llmOutput.personUpdates) {
+            const updateData: Partial<PersonGroupProfile> = {};
+            const changes: string[] = [];
+
+            if (pu.traits?.length) { updateData.traits = pu.traits; changes.push(`traits=[${pu.traits.join(",")}]`); }
+            if (pu.interests?.length) { updateData.interests = pu.interests; changes.push(`interests=[${pu.interests.join(",")}]`); }
+            if (pu.communicationStyle) { updateData.communicationStyle = pu.communicationStyle; changes.push(`style=${pu.communicationStyle}`); }
+            if (pu.relationToAgent) { updateData.relationToAgent = pu.relationToAgent; changes.push(`relation=${pu.relationToAgent}`); }
+            if (pu.dunbarReason) { updateData.dunbarReason = pu.dunbarReason; }
+            // 注意：不再写入 pu.dunbarTier，由 computeAffinityScores 统一计算
+
+            if (changes.length > 0) {
+                const compositeUid = ensureCompositeId(getPlatform(chatId), pu.userId);
+                memory.upsertPersonGroupProfile(compositeUid, chatId, updateData);
+                log.debug("Reflection 4a: 写入画像增量", { userId: compositeUid, changes: changes.join("; ") });
+                personUpdates.push({
+                    userId: pu.userId,
+                    chatId,
+                    changes: changes.join("; "),
+                });
+            }
+        }
+
+        const qualityMap = new Map<string, InteractionQuality | undefined>();
+        for (const pu of llmOutput.personUpdates) {
+            if (pu.interactionQuality) {
+                const compositeUid = ensureCompositeId(getPlatform(chatId), pu.userId);
+                qualityMap.set(compositeUid, pu.interactionQuality);
+            }
+        }
+
+        // 4a-score. 亲和度评分：计算 affinityScore 并派生 dunbarTier
+        const updatedProfiles = memory.getProfilesForChat(chatId);
+        {
+            const scores = computeAffinityScores(updatedProfiles, stats, qualityMap, isDirectMessage, memory, chatId);
+            for (const [userId, { score, tier }] of scores) {
+                memory.upsertPersonGroupProfile(userId, chatId, {
+                    affinityScore: score,
+                    dunbarTier: tier,
+                });
+                log.debug("Reflection 4a-score: 亲和度评分", { userId, score, tier });
+            }
+        }
+
+        // 4a″. 将本次 interactions/LLM relationshipEvents 转为带证据的 recentEpisodes
+        const relationshipEpisodes = buildRelationshipEpisodes({
+            chatId,
+            interactions,
+            topics,
+            memory,
+            qualityMap,
+            relationshipEvents: llmOutput.relationshipEvents ?? [],
+        });
+        if (relationshipEpisodes.length > 0) {
+            const profilesByUserId = new Map(updatedProfiles.map(p => [p.userId, p]));
+            const episodesByUser = new Map<string, InteractionEpisode[]>();
+            for (const ep of relationshipEpisodes) {
+                if (!ep.userId || ep.userId === "agent") continue;
+                const arr = episodesByUser.get(ep.userId) ?? [];
+                arr.push(ep);
+                episodesByUser.set(ep.userId, arr);
+            }
+            for (const [userId, userEpisodes] of episodesByUser) {
+                const profile = profilesByUserId.get(userId);
+                if (!profile) continue;
+                const existing = profile.recentEpisodes ?? [];
+                const existingIds = new Set(existing.map(e => e.id));
+                const newEpisodes = userEpisodes.filter(ep => !existingIds.has(ep.id));
+                if (newEpisodes.length > 0) {
+                    memory.upsertPersonGroupProfile(userId, chatId, {
+                        recentEpisodes: [...existing, ...newEpisodes],
+                    });
+                    log.debug("Reflection 4a″: 写入 richer recentEpisodes", {
+                        userId, count: newEpisodes.length, total: existing.length + newEpisodes.length,
+                    });
+                }
+            }
+        }
+
+        // 4b. 事实更新（支持新增/修改/删除）
+        const newFactsForEmbedding: Array<{ index: number; text: string }> = [];
+        for (let i = 0; i < llmOutput.factUpdates.length; i++) {
+            const fact = llmOutput.factUpdates[i];
+            if (fact.action === "delete" && fact.id) {
+                // 删除已有 fact
+                const deleted = memory.deleteFact(fact.id);
+                log.debug("Reflection 4b: 删除事实", { id: fact.id, deleted });
+                continue;
+            }
+            if (fact.id) {
+                // 更新已有 fact
+                memory.updateFact(fact.id, {
+                    content: fact.content,
+                    category: fact.category,
+                    ...buildFactProvenance(fact, topics, interactions, chatId, groupModel, isDirectMessage, chatIsPrivate, startTime),
+                });
+                newCoreFacts.push(`[updated] ${fact.content}`);
+                log.debug("Reflection 4b: 更新事实", { id: fact.id, subject: fact.subject });
+            } else {
+                // 新增 fact（稍后生成 embedding）
+                // 确保 subject 是 composite ID（防止 LLM 写入显示名）
+                const resolvedSubject = ensureCompositeId(getPlatform(chatId), fact.subject);
+                fact.subject = resolvedSubject;
+                newFactsForEmbedding.push({ index: i, text: `${resolvedSubject}: ${fact.content}` });
+            }
+        }
+        // 新增 facts：先落盘（不带 embedding），向量异步后台补齐——不阻塞 reflection。
+        for (let ei = 0; ei < newFactsForEmbedding.length; ei++) {
+            const fact = llmOutput.factUpdates[newFactsForEmbedding[ei].index];
+            const fid = memory.storeFact(
+                fact.subject, fact.content, fact.category, `reflection:${chatId}`,
+                undefined,
+                undefined, // embedding 异步补（事务提交后触发）
+                undefined,
+                buildFactProvenance(fact, topics, interactions, chatId, groupModel, isDirectMessage, chatIsPrivate, startTime),
+            );
+            if (embCfg) storedForEmbed.push({ id: fid, text: newFactsForEmbedding[ei].text });
+            newCoreFacts.push(fact.content);
+            log.debug("Reflection 4b: 新增事实", { subject: fact.subject, category: fact.category });
+        }
+
+        // 4b′. 回写话题情感到 topics 表
+        if (llmOutput.topicsSummary.length > 0) {
+            const topicByLabel = new Map(topics.map(t => [t.label, t]));
+            for (const ts of llmOutput.topicsSummary) {
+                const topic = topicByLabel.get(ts.label);
+                if (topic && ts.sentiment) {
+                    // 用 updateTopicById 按 SQLite id 更新，避免将 UUID 当作 pipeline_topic_id 插入重复行
+                    memory.updateTopicById(topic.id, {
+                        sentiment: ts.sentiment as TopicNode["sentiment"],
+                    });
+                    log.debug("Reflection 4b′: 回写话题情感", { label: ts.label, sentiment: ts.sentiment });
+                }
+            }
+        }
+
+        // 4c. 更新群组画像 + lastReflectedAt
+        // 计算近 7 天日均消息量（stickiness 升级依据，architecture_v2.md §2.2）
+        const recentMsgCount = memory.countRecentMessages(chatId, 7);
+        const avgMessagesPerDay = Math.round((recentMsgCount / 7) * 10) / 10;
+
+        const groupUpdateData: Partial<GroupModel> = {
+            lastReflectedAt: startTime,
+            avgMessagesPerDay,
+        };
+        if (gu.agentRole) groupUpdateData.agentRole = gu.agentRole;
+        if (gu.engagementLevel) groupUpdateData.engagementLevel = gu.engagementLevel;
+        if (gu.hotTopics) groupUpdateData.hotTopics = gu.hotTopics;
+        if (gu.tabooTopics) groupUpdateData.tabooTopics = gu.tabooTopics;
+        if (gu.description) groupUpdateData.description = gu.description;
+        if (gu.communicationNorms) groupUpdateData.communicationNorms = gu.communicationNorms;
+        if (gu.recentFeedback) groupUpdateData.recentFeedback = capRecentFeedback(gu.recentFeedback);
+
+        const reflectionFeedback = [
+            llmOutput.insights ? `[反思洞察] ${llmOutput.insights}` : "",
+            ...(llmOutput.agentFeedback?.effectiveBehaviors?.length
+                ? [`[有效互动] ${llmOutput.agentFeedback.effectiveBehaviors.join("；")}`]
+                : []),
+            ...(llmOutput.agentFeedback?.avoidBehaviors?.length
+                ? [`[避免方式] ${llmOutput.agentFeedback.avoidBehaviors.join("；")}`]
+                : []),
+            ...(llmOutput.agentFeedback?.toneHints?.length
+                ? [`[语气提示] ${llmOutput.agentFeedback.toneHints.join("；")}`]
+                : []),
+            ...(llmOutput.followupCandidates?.length
+                ? [`[可回访] ${llmOutput.followupCandidates
+                    .slice(0, 5)
+                    .map(item => [item.userId, item.topic, item.suggestedAction ?? item.reason].filter(Boolean).join(" / "))
+                    .join("；")}`]
+                : []),
+        ].filter(Boolean);
+
+        // 将 reflection 对 agent 行为的洞察追加到 recentFeedback，并封顶防止无限膨胀
+        if (reflectionFeedback.length > 0) {
+            const existingFeedback = groupUpdateData.recentFeedback || groupModel?.recentFeedback || "";
+            const combinedFeedback = existingFeedback
+                ? `${existingFeedback}\n${reflectionFeedback.join("\n")}`
+                : reflectionFeedback.join("\n");
+            groupUpdateData.recentFeedback = capRecentFeedback(combinedFeedback);
+        }
+
+        memory.upsertGroupModel(groupModelKey, groupUpdateData);
+        log.debug("Reflection 4c: 更新群组画像", { chatId, groupModelKey, lastReflectedAt: startTime, insightsWritten: !!llmOutput.insights });
+    });
+
+    // 异步补 embedding（事务已提交，fire-and-forget；事实已落盘，向量后台补齐）
     if (embCfg && storedForEmbed.length > 0) {
         void (async () => {
             try {
@@ -525,119 +595,71 @@ export async function runReflection(
         })();
     }
 
-    // 4b′. 回写话题情感到 topics 表
-    if (llmOutput.topicsSummary.length > 0) {
-        const topicByLabel = new Map(topics.map(t => [t.label, t]));
-        for (const ts of llmOutput.topicsSummary) {
-            const topic = topicByLabel.get(ts.label);
-            if (topic && ts.sentiment) {
-                // 用 updateTopicById 按 SQLite id 更新，避免将 UUID 当作 pipeline_topic_id 插入重复行
-                memory.updateTopicById(topic.id, {
-                    sentiment: ts.sentiment as TopicNode["sentiment"],
-                });
-                log.debug("Reflection 4b′: 回写话题情感", { label: ts.label, sentiment: ts.sentiment });
-            }
-        }
-    }
-
-    // 4c. 更新群组画像 + lastReflectedAt
-    // 计算近 7 天日均消息量（stickiness 升级依据，architecture_v2.md §2.2）
-    const recentMsgCount = memory.countRecentMessages(chatId, 7);
-    const avgMessagesPerDay = Math.round((recentMsgCount / 7) * 10) / 10;
-
-    const gu = llmOutput.groupUpdates;
-    const groupUpdateData: Partial<GroupModel> = {
-        lastReflectedAt: startTime,
-        avgMessagesPerDay,
-    };
-    if (gu.agentRole) groupUpdateData.agentRole = gu.agentRole;
-    if (gu.engagementLevel) groupUpdateData.engagementLevel = gu.engagementLevel;
-    if (gu.hotTopics) groupUpdateData.hotTopics = gu.hotTopics;
-    if (gu.tabooTopics) groupUpdateData.tabooTopics = gu.tabooTopics;
-    if (gu.description) groupUpdateData.description = gu.description;
-    if (gu.communicationNorms) groupUpdateData.communicationNorms = gu.communicationNorms;
-    if (gu.recentFeedback) groupUpdateData.recentFeedback = gu.recentFeedback;
-
-    const reflectionFeedback = [
-        llmOutput.insights ? `[反思洞察] ${llmOutput.insights}` : "",
-        ...(llmOutput.agentFeedback?.effectiveBehaviors?.length
-            ? [`[有效互动] ${llmOutput.agentFeedback.effectiveBehaviors.join("；")}`]
-            : []),
-        ...(llmOutput.agentFeedback?.avoidBehaviors?.length
-            ? [`[避免方式] ${llmOutput.agentFeedback.avoidBehaviors.join("；")}`]
-            : []),
-        ...(llmOutput.agentFeedback?.toneHints?.length
-            ? [`[语气提示] ${llmOutput.agentFeedback.toneHints.join("；")}`]
-            : []),
-        ...(llmOutput.followupCandidates?.length
-            ? [`[可回访] ${llmOutput.followupCandidates
-                .slice(0, 5)
-                .map(item => [item.userId, item.topic, item.suggestedAction ?? item.reason].filter(Boolean).join(" / "))
-                .join("；")}`]
-            : []),
-    ].filter(Boolean);
-
-    // 将 reflection 对 agent 行为的洞察追加到 recentFeedback，使其被 attend 上下文自动消费
-    if (reflectionFeedback.length > 0) {
-        const existingFeedback = groupUpdateData.recentFeedback || groupModel?.recentFeedback || "";
-        groupUpdateData.recentFeedback = existingFeedback
-            ? `${existingFeedback}\n${reflectionFeedback.join("\n")}`
-            : reflectionFeedback.join("\n");
-    }
-
-    memory.upsertGroupModel(chatId, groupUpdateData);
-    log.debug("Reflection 4c: 更新群组画像", { chatId, lastReflectedAt: startTime, insightsWritten: !!llmOutput.insights });
-
-    // 4d. 情感记忆合并（LLM 辅助分析）
+    // 4d. 情感记忆合并（含异步 LLM 辅助分析，必须保持在 SQLite 事务外；单次读取全部最新 profile 避免 O(P²)）
+    const profilesForMerge = memory.getProfilesForChat(chatId);
     let totalMerged = 0;
-    for (const profile of profiles) {
-        const merged = await mergeEpisodes(profile.userId, chatId, memory, llmConfigs, reflectionConfig);
+    for (const profile of profilesForMerge) {
+        const merged = await mergeEpisodes(profile.userId, chatId, memory, llmConfigs, reflectionConfig, profile);
         if (merged > 0) {
             log.debug("Reflection 4d: 情感合并", { userId: profile.userId, merged });
         }
         totalMerged += merged;
     }
 
-    // 4e. 邦巴分层精度裁剪
-    for (const profile of profiles) {
-        const trimmed = trimProfileByTier(profile.userId, chatId, memory, reflectionConfig?.tierLimits);
-        if (trimmed) {
-            log.debug("Reflection 4e: 邦巴裁剪已应用", { userId: profile.userId });
+    // 4e–4f. 邓巴分层精度裁剪 + 人数上限检查（单次读取 + 单事务落盘）
+    const profilesForDunbar = memory.getProfilesForChat(chatId);
+    memory.runInTransaction(() => {
+        // 4e. 邓巴分层精度裁剪
+        for (const profile of profilesForDunbar) {
+            const trimmed = trimProfileByTier(profile.userId, chatId, memory, reflectionConfig?.tierLimits, profile);
+            if (trimmed) {
+                log.debug("Reflection 4e: 邦巴裁剪已应用", { userId: profile.userId });
+            }
         }
-    }
 
-    // 4f. 邦巴分层人数上限检查
-    const DUNBAR_COUNT_LIMITS: Record<number, number> = { 1: 15, 2: 50, 3: 150 };
-    const updatedProfiles = memory.getProfilesForChat(chatId);
-    const tierGroups = new Map<number, typeof updatedProfiles>();
+        // 4f. 邓巴分层人数上限检查（按 1 → 2 → 3 顺序级联降级）
+        const DUNBAR_COUNT_LIMITS: Record<1 | 2 | 3, number> = { 1: 15, 2: 50, 3: 150 };
+        const tierGroups = new Map<number, PersonGroupProfile[]>();
 
-    for (const p of updatedProfiles) {
-        const tier = p.dunbarTier;
-        if (!tierGroups.has(tier)) tierGroups.set(tier, []);
-        tierGroups.get(tier)!.push(p);
-    }
+        for (const p of profilesForDunbar) {
+            const tier = p.dunbarTier;
+            let list = tierGroups.get(tier);
+            if (!list) {
+                list = [];
+                tierGroups.set(tier, list);
+            }
+            list.push(p);
+        }
 
-    for (const [tier, limit] of Object.entries(DUNBAR_COUNT_LIMITS)) {
-        const t = Number(tier);
-        const group = tierGroups.get(t);
-        if (!group || group.length <= limit) continue;
+        for (const t of [1, 2, 3] as const) {
+            const limit = DUNBAR_COUNT_LIMITS[t];
+            const group = tierGroups.get(t);
+            if (!group || group.length <= limit) continue;
 
-        // 按 messageCount 升序排序，最不活跃的排前面
-        group.sort((a, b) => a.messageCount - b.messageCount);
-        const excess = group.length - limit;
-        const demoted = group.slice(0, excess);
+            // 按 messageCount 升序排序，最不活跃的排前面
+            group.sort((a, b) => a.messageCount - b.messageCount);
+            const excess = group.length - limit;
+            const demoted = group.slice(0, excess);
 
-        for (const p of demoted) {
             const newTier = Math.min(t + 1, 4) as 1 | 2 | 3 | 4;
-            memory.upsertPersonGroupProfile(p.userId, chatId, {
-                dunbarTier: newTier,
-                dunbarReason: `Tier ${t} 超出上限 ${limit}，按活跃度降级`,
-            });
-            log.debug("Reflection 4f: 邦巴降级", {
-                userId: p.userId, from: t, to: newTier, messageCount: p.messageCount,
-            });
+            let nextGroup = tierGroups.get(newTier);
+            if (!nextGroup) {
+                nextGroup = [];
+                tierGroups.set(newTier, nextGroup);
+            }
+
+            for (const p of demoted) {
+                memory.upsertPersonGroupProfile(p.userId, chatId, {
+                    dunbarTier: newTier,
+                    dunbarReason: `Tier ${t} 超出上限 ${limit}，按活跃度降级`,
+                });
+                nextGroup.push({ ...p, dunbarTier: newTier });
+                log.debug("Reflection 4f: 邦巴降级", {
+                    userId: p.userId, from: t, to: newTier, messageCount: p.messageCount,
+                });
+            }
         }
-    }
+    });
 
     // ── Step 5: 返回结果 ──
     const result: ReflectionResult = {
@@ -673,8 +695,12 @@ export async function runReflection(
         ].join("\n");
 
         let currentState = "";
-        if (existsSync(AGENT_STATE_PATH)) {
-            currentState = readFileSync(AGENT_STATE_PATH, "utf-8");
+        try {
+            currentState = await readFile(AGENT_STATE_PATH, "utf-8");
+        } catch (readErr: unknown) {
+            if ((readErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+                throw readErr;
+            }
         }
 
         const newState = currentState + reflectionEntry;
@@ -683,7 +709,7 @@ export async function runReflection(
             ? "# Agent State\n\n...[早期记录已省略]\n\n" + newState.slice(newState.length - maxChars)
             : newState.startsWith("# Agent State") ? newState : "# Agent State\n" + newState;
 
-        writeFileSync(AGENT_STATE_PATH, finalState, "utf-8");
+        await writeFile(AGENT_STATE_PATH, finalState, "utf-8");
         log.debug("Reflection Step 6: agent-state 已更新");
     } catch (err) {
         log.warn("Reflection Step 6: agent-state 写入失败", { error: String(err) });
@@ -842,7 +868,14 @@ function computeAffinityScores(
         interactionDays.push(activeDays);
         depthValues.push(depth);
 
-        return { userId: p.userId, interactionCount, activeDays, depth, lastInteractionAt };
+        return {
+            userId: p.userId,
+            existingAffinity: p.affinityScore ?? 0,
+            interactionCount,
+            activeDays,
+            depth,
+            lastInteractionAt,
+        };
     });
 
     // 排序用于百分位计算
@@ -858,7 +891,7 @@ function computeAffinityScores(
     for (const dim of profileDimensions) {
         // 30天内零互动 → 保底 5 分或原分衰减
         if (dim.interactionCount === 0) {
-            const existing = profiles.find(p => p.userId === dim.userId)?.affinityScore ?? 0;
+            const existing = dim.existingAffinity;
             // 如果之前有分，按时间衰减
             const daysSilent = dim.lastInteractionAt
                 ? (nowMs - new Date(dim.lastInteractionAt).getTime()) / 86400_000
@@ -945,36 +978,32 @@ function getMergeSystemPrompt(): string {
     return _mergeSystemPrompt;
 }
 
-let _reflectionUserInstruction: string | null = null;
+let _reflectionUserInstructionTpl: string | null = null;
+let _reflectionDmOverride: string | null = null;
 
-function getReflectionUserInstruction(): string {
-    if (!_reflectionUserInstruction) {
+function getReflectionUserInstruction(isDirectMessage: boolean = false): string {
+    // 兼容已有私聊 override 文件
+    if (isDirectMessage && hasOverride("memory/reflection-dm-user-instruction.md")) {
+        if (!_reflectionDmOverride) {
+            _reflectionDmOverride = loadPromptFile("memory/reflection-dm-user-instruction.md")?.trim() ?? null;
+        }
+        if (_reflectionDmOverride) return _reflectionDmOverride;
+    }
+
+    if (!_reflectionUserInstructionTpl) {
         const content = loadPromptFile("memory/reflection-user-instruction.md");
         if (content) {
-            _reflectionUserInstruction = content.trim();
-            log.debug("Reflection user instruction 已加载", { length: _reflectionUserInstruction.length });
+            _reflectionUserInstructionTpl = content.trim();
+            log.debug("Reflection user instruction 已加载", { length: _reflectionUserInstructionTpl.length });
         } else {
             log.warn("Reflection user instruction 文件未找到，使用内置默认值");
-            _reflectionUserInstruction = "请根据以上数据，输出 JSON 格式的反思结果。";
+            _reflectionUserInstructionTpl = "请根据以上数据，输出 JSON 格式的反思结果。";
         }
     }
-    return _reflectionUserInstruction;
-}
-
-let _reflectionDmUserInstruction: string | null = null;
-
-function getReflectionDmUserInstruction(): string {
-    if (!_reflectionDmUserInstruction) {
-        const content = loadPromptFile("memory/reflection-dm-user-instruction.md");
-        if (content) {
-            _reflectionDmUserInstruction = content.trim();
-            log.debug("Reflection DM user instruction 已加载", { length: _reflectionDmUserInstruction.length });
-        } else {
-            log.warn("Reflection DM user instruction 文件未找到，回退到群聊版本");
-            _reflectionDmUserInstruction = getReflectionUserInstruction();
-        }
-    }
-    return _reflectionDmUserInstruction;
+    return renderTemplate(_reflectionUserInstructionTpl, {
+        isDm: isDirectMessage,
+        isGroup: !isDirectMessage,
+    });
 }
 
 let _mergeEpisodesUserTpl: string | null = null;
@@ -1013,8 +1042,8 @@ function getMergeCascadeUserTpl(): string {
 registerCacheClear(() => {
     _reflectionSystemPrompt = null;
     _mergeSystemPrompt = null;
-    _reflectionUserInstruction = null;
-    _reflectionDmUserInstruction = null;
+    _reflectionUserInstructionTpl = null;
+    _reflectionDmOverride = null;
     _mergeEpisodesUserTpl = null;
     _mergeCascadeUserTpl = null;
 });
@@ -1200,10 +1229,8 @@ function buildReflectionPrompt(
         }
     }
 
-    // 请求（私聊用专用 instruction，群聊用通用 instruction）
-    const userInstruction = isDirectMessage
-        ? getReflectionDmUserInstruction()
-        : getReflectionUserInstruction();
+    // 请求（同一模板按 isDirectMessage 渲染群聊/私聊特化段落）
+    const userInstruction = getReflectionUserInstruction(isDirectMessage);
     sections.push(`## 请求\n\n${userInstruction}`);
 
     return sections.join("\n\n---\n\n");
@@ -1222,8 +1249,33 @@ function formatUserLabel(memory: MemoryStoreV2 | undefined, userId: string, fall
     return `${name}(${userId})`;
 }
 
+/** group_models.recent_feedback 的字符上限，防止反思持续追加导致无界膨胀 */
+const MAX_RECENT_FEEDBACK_CHARS = 2000;
+
+function capRecentFeedback(text: string, maxChars: number = MAX_RECENT_FEEDBACK_CHARS): string {
+    if (text.length <= maxChars) return text;
+    const lines = text.split("\n");
+    const kept: string[] = [];
+    let total = 0;
+    for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        const added = kept.length > 0 ? line.length + 1 : line.length;
+        if (total + added > maxChars) {
+            if (kept.length === 0) {
+                kept.push(line.slice(-maxChars));
+            }
+            break;
+        }
+        kept.push(line);
+        total += added;
+    }
+    return kept.reverse().join("\n");
+}
+
 function formatChatLabel(memory: MemoryStoreV2 | undefined, chatId: string, fallbackTitle?: string | null): string {
-    const model = memory?.getGroupModel(getGroupModelKey(chatId));
+    const key = safeGroupModelKey(chatId);
+    const model = memory?.getGroupModel(key)
+        ?? (key !== chatId ? memory?.getGroupModel(chatId) : null);
     const title = model?.chatTitle?.trim() || fallbackTitle?.trim() || chatId;
     return `${title}(${chatId})`;
 }
@@ -1606,9 +1658,11 @@ export function trimProfileByTier(
     chatId: string,
     memory: MemoryStoreV2,
     tierOverrides?: Partial<TierLimitsConfig>,
+    preloadedProfile?: PersonGroupProfile | null,
 ): boolean {
-    const profiles = memory.getProfilesForChat(chatId);
-    const profile = profiles.find(p => p.userId === userId);
+    const profile = preloadedProfile !== undefined
+        ? preloadedProfile
+        : memory.getPersonGroupProfile(userId, chatId);
     if (!profile) return false;
 
     const tier = profile.dunbarTier ?? 4;
@@ -1691,9 +1745,11 @@ export async function mergeEpisodes(
     memory: MemoryStoreV2,
     llmConfigs?: LLMConfig[],
     reflectionConfig?: ReflectionExternalConfig,
+    preloadedProfile?: PersonGroupProfile | null,
 ): Promise<number> {
-    const profiles = memory.getProfilesForChat(chatId);
-    const profile = profiles.find(p => p.userId === userId);
+    const profile = preloadedProfile !== undefined
+        ? preloadedProfile
+        : memory.getPersonGroupProfile(userId, chatId);
     if (!profile) return 0;
 
     const now = Date.now();
@@ -1726,17 +1782,20 @@ export async function mergeEpisodes(
     // 历史条目在生成当时已提升过；级联合并只是 per-chat 记忆的压缩，不构成新证据，
     // 若也提升会把已被后续 reflection 修正/淘汰的旧内容原样灌回全局行。
     const newWeekEntries: MergedMemory[] = [];
-    const baseMemoryContext = buildExistingMemoryContext({
-        userId,
-        chatId,
-        memory,
-        profile,
-        referenceMemories: existingMerged,
-        recentEpisodes: kept,
-    });
 
     // ── Step 2: 将过期 episodes 按 ISO 周分组→生成 week MergedMemory ──
     if (toMerge.length > 0) {
+        const baseMemoryContext = llmConfigs?.length
+            ? buildExistingMemoryContext({
+                userId,
+                chatId,
+                memory,
+                profile,
+                referenceMemories: existingMerged,
+                recentEpisodes: kept,
+            })
+            : "";
+
         const weekGroups = groupByPeriod(toMerge.map(ep => ({
             id: ep.id,
             date: ep.date,
@@ -1778,35 +1837,47 @@ export async function mergeEpisodes(
         }
     }
 
+    let anyCascaded = false;
+
     // ── Step 3: 合并 week → month (>30天的 week) ──
     const monthCutoff = now - thresholds.weekToMonth * 86400_000;
-    await cascadeMerge(newMergedList, "week", "month", monthCutoff, llmConfigs, reflectionConfig, {
+    if (await cascadeMerge(newMergedList, "week", "month", monthCutoff, llmConfigs, reflectionConfig, {
         userId,
         chatId,
         memory,
         profile,
         recentEpisodes: kept,
-    });
+    })) {
+        anyCascaded = true;
+    }
 
     // ── Step 4: 合并 month → quarter (>90天的 month) ──
     const quarterCutoff = now - thresholds.monthToQuarter * 86400_000;
-    await cascadeMerge(newMergedList, "month", "quarter", quarterCutoff, llmConfigs, reflectionConfig, {
+    if (await cascadeMerge(newMergedList, "month", "quarter", quarterCutoff, llmConfigs, reflectionConfig, {
         userId,
         chatId,
         memory,
         profile,
         recentEpisodes: kept,
-    });
+    })) {
+        anyCascaded = true;
+    }
 
     // ── Step 5: 合并 quarter → year (>365天的 quarter) ──
     const yearCutoff = now - thresholds.quarterToYear * 86400_000;
-    await cascadeMerge(newMergedList, "quarter", "year", yearCutoff, llmConfigs, reflectionConfig, {
+    if (await cascadeMerge(newMergedList, "quarter", "year", yearCutoff, llmConfigs, reflectionConfig, {
         userId,
         chatId,
         memory,
         profile,
         recentEpisodes: kept,
-    });
+    })) {
+        anyCascaded = true;
+    }
+
+    if (toMerge.length === 0 && !anyCascaded) {
+        return 0;
+    }
 
     // ── Step 6: 写回 ──
     // 按 periodStart 降序排列（最近的在前）
@@ -2300,7 +2371,7 @@ async function cascadeMerge(
     llmConfigs?: LLMConfig[],
     reflectionConfig?: ReflectionExternalConfig,
     context?: CascadeMergeContext,
-): Promise<void> {
+): Promise<boolean> {
     const toUpgrade: MergedMemory[] = [];
     const remaining: number[] = []; // indices to keep
 
@@ -2314,7 +2385,7 @@ async function cascadeMerge(
         }
     }
 
-    if (toUpgrade.length === 0) return;
+    if (toUpgrade.length === 0) return false;
 
     log.debug("cascadeMerge 开始", {
         source: sourceGranularity, target: targetGranularity,
@@ -2338,7 +2409,7 @@ async function cascadeMerge(
         const allHighlights = items.flatMap(i => i.highlights);
         const totalCount = items.reduce((sum, i) => sum + i.interactionCount, 0);
         const sentiments = items.map(i => i.overallSentiment);
-        const existingMemoryContext = context
+        const existingMemoryContext = (context && llmConfigs?.length)
             ? buildExistingMemoryContext({
                 userId: context.userId,
                 chatId: context.chatId,
@@ -2372,6 +2443,7 @@ async function cascadeMerge(
     const kept = remaining.map(i => list[i]);
     list.length = 0;
     list.push(...kept, ...newEntries);
+    return true;
 }
 
 /** 根据粒度计算 period key */

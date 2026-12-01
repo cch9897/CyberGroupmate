@@ -198,6 +198,10 @@ export class Sandbox extends EventEmitter {
     private static MAX_TABS = 5;
     /** 每个 Tab 的滚动缓冲区最大行数 */
     private static MAX_SCROLLBACK_LINES = 500;
+    /** monitor / busy sentinel 检测的滑动尾窗上限（防长时间后台输出内存暴涨与 O(N²) 正则扫描） */
+    private static MAX_SENTINEL_BUFFER_CHARS = 4_096;
+    /** pendingRequest 命令输出缓冲上限（512KB） */
+    private static MAX_PENDING_OUTPUT_BUFFER_CHARS = 512 * 1024;
     /** shell.runBackground 默认空闲超时（无输出多久判定空闲）：2 分钟 */
     private static DEFAULT_IDLE_TIMEOUT = 120_000;
     /** shell.runBackground 默认硬运行上限：30 分钟 */
@@ -380,26 +384,36 @@ export class Sandbox extends EventEmitter {
             this.handleWorkerMessage(line);
         });
 
-        // 等待 worker ready
-        await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => {
-                reject(new Error("Sandbox worker did not become ready within 10s"));
-            }, 10000);
+        try {
+            // 等待 worker ready
+            await new Promise<void>((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    this.pendingRequests.delete("__ready__");
+                    reject(new Error("Sandbox worker did not become ready within 10s"));
+                }, 10000);
 
-            this.pendingRequests.set("__ready__", {
-                resolve: () => {
-                    clearTimeout(timer);
-                    resolve();
-                },
-                reject: (err) => {
-                    clearTimeout(timer);
-                    reject(err);
-                },
+                this.pendingRequests.set("__ready__", {
+                    resolve: () => {
+                        clearTimeout(timer);
+                        resolve();
+                    },
+                    reject: (err) => {
+                        clearTimeout(timer);
+                        reject(err);
+                    },
+                    timer,
+                });
             });
-        });
 
-        // ─── 启动 PTY shell ───
-        await this.startPty();
+            // ─── 启动 PTY shell ───
+            await this.startPty();
+        } catch (err) {
+            const readyPending = this.pendingRequests.get("__ready__");
+            if (readyPending?.timer) clearTimeout(readyPending.timer);
+            this.pendingRequests.delete("__ready__");
+            await this.stop().catch(() => {});
+            throw err;
+        }
     }
 
     /**
@@ -787,6 +801,8 @@ export class Sandbox extends EventEmitter {
                 const exitCode = parseInt(match[1], 10);
                 tab.outputBuffer = "";
                 this.fireShellWake(tab, "exit", exitCode);
+            } else if (tab.outputBuffer.length > Sandbox.MAX_SENTINEL_BUFFER_CHARS) {
+                tab.outputBuffer = tab.outputBuffer.slice(-Sandbox.MAX_SENTINEL_BUFFER_CHARS);
             }
             return;
         }
@@ -794,19 +810,23 @@ export class Sandbox extends EventEmitter {
         // ─── 有 pendingRequest：正常 sentinel 检测 ───
         if (tab.pendingRequest) {
             tab.outputBuffer += data;
+            if (tab.outputBuffer.length > Sandbox.MAX_PENDING_OUTPUT_BUFFER_CHARS) {
+                tab.outputBuffer = tab.outputBuffer.slice(-Sandbox.MAX_PENDING_OUTPUT_BUFFER_CHARS);
+            }
 
             const sentinel = `__SANDBOX_DONE_${tab.pendingRequest.id}`;
             const sentinelRegex = new RegExp(
                 `${sentinel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}_(\\d+)_(.+?)__`
             );
-            const match = tab.outputBuffer.match(sentinelRegex);
+            const scanStart = Math.max(0, tab.outputBuffer.length - data.length - 512);
+            const match = tab.outputBuffer.slice(scanStart).match(sentinelRegex);
 
             if (match) {
                 const exitCode = parseInt(match[1], 10);
                 const cwd = match[2].trim();
                 if (tab.id === "default") this.shellCwd = cwd;
 
-                const sentinelIdx = tab.outputBuffer.indexOf(match[0]);
+                const sentinelIdx = scanStart + (match.index ?? 0);
                 let output = tab.outputBuffer.slice(0, sentinelIdx).trim();
 
                 const echoLine = `echo '${sentinel}'_$?_$(pwd)__`;
@@ -863,6 +883,8 @@ export class Sandbox extends EventEmitter {
                 tab.outputBuffer = "";
                 tab.lastSentinelId = undefined;
                 log.info("PTY tab auto-recovered to idle", { tabId: tab.id });
+            } else if (tab.outputBuffer.length > Sandbox.MAX_SENTINEL_BUFFER_CHARS) {
+                tab.outputBuffer = tab.outputBuffer.slice(-Sandbox.MAX_SENTINEL_BUFFER_CHARS);
             }
         }
     }
@@ -1044,20 +1066,42 @@ export class Sandbox extends EventEmitter {
             return;
         }
 
+        const child = this.child;
+        if (child.exitCode !== null || child.signalCode !== null) {
+            this.child = null;
+            this.rl = null;
+            this.stopping = false;
+            return;
+        }
+
         return new Promise<void>((resolve) => {
-            this.child!.once("exit", () => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(killTimer);
                 this.child = null;
                 this.rl = null;
                 this.stopping = false;
                 resolve();
-            });
-            this.child!.kill("SIGTERM");
+            };
 
-            setTimeout(() => {
-                if (this.child) {
-                    this.child.kill("SIGKILL");
-                }
+            const killTimer = setTimeout(() => {
+                try {
+                    if (child.exitCode === null && child.signalCode === null) {
+                        child.kill("SIGKILL");
+                    }
+                } catch { /* ignore */ }
+                finish();
             }, 3000);
+            killTimer.unref?.();
+
+            child.once("exit", finish);
+            try {
+                child.kill("SIGTERM");
+            } catch {
+                finish();
+            }
         });
     }
 

@@ -473,7 +473,7 @@
       {#if !$llmLogs.length}
         <div class="text-sm opacity-40 p-4">等待 LLM 调用...</div>
       {:else}
-        {#each $llmLogs as entry}
+        {#each $llmLogs as entry (entry.callId)}
           {@const r = entry.response}
           {@const callerBadge = CALLER_COLORS[entry.caller] || "badge-ghost"}
           {@const time = new Date(entry.timestamp).toLocaleTimeString()}

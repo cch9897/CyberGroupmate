@@ -196,7 +196,7 @@ const DEFAULT_MAX_TURNS = 30;
 const MAX_OUTPUT_CHARS = 32768;
 
 /** LLM 推理中收到新消息后稍等片刻，合并连续 direct attention */
-const LLM_PENDING_ABORT_DEBOUNCE_MS = 2000;
+const LLM_PENDING_ABORT_DEBOUNCE_MS = 1200;
 
 /** 模型显式终止标记 */
 const END_TURN_MARKER = "<end_task>";
@@ -405,6 +405,21 @@ function hasSessionDigest(thinking?: string): boolean {
     return Boolean(match?.[1]?.trim());
 }
 
+function extractSessionDigestBlock(text?: string): string | null {
+    const trimmed = text?.trim();
+    if (!trimmed) return null;
+    const match = trimmed.match(/\[SESSION_DIGEST\]([\s\S]*?)\[\/SESSION_DIGEST\]/);
+    if (!match?.[1]?.trim()) return null;
+    return match[0].trim();
+}
+
+function hasInspectableExecutionOutput(results: ExecutionResult[]): boolean {
+    return results.some((r) => {
+        const out = (r.output ?? "").trim();
+        return out.length > 0 && out !== "undefined";
+    });
+}
+
 function buildMissingDigestObservation(): string {
     return [
         "[⚠ 结束前缺少 SESSION_DIGEST]",
@@ -546,6 +561,26 @@ export async function runCodeActSession(
     let toolFormatErrors = 0;
     let effectiveMaxTurns = maxTurns;
     let effectiveExecuteTimeout = executeTimeout;
+    let manifestEmitted = false;
+    let rollingCacheBreakpointMsg: ChatMessage | null = null;
+
+    const updateRollingCacheBreakpoint = () => {
+        if (rollingCacheBreakpointMsg) {
+            delete rollingCacheBreakpointMsg.cacheBreakpoint;
+            rollingCacheBreakpointMsg = null;
+        }
+        let nonSystemBreakpoints = 0;
+        let lastNonSystem: ChatMessage | null = null;
+        for (const msg of messages) {
+            if (msg.role === "system") continue;
+            if (msg.cacheBreakpoint) nonSystemBreakpoints++;
+            lastNonSystem = msg;
+        }
+        if (lastNonSystem && !lastNonSystem.cacheBreakpoint && nonSystemBreakpoints < 3) {
+            lastNonSystem.cacheBreakpoint = true;
+            rollingCacheBreakpointMsg = lastNonSystem;
+        }
+    };
 
     messages = messages.map((message) => typeof message.content === "string"
         ? { ...message, content: sanitizePromptTimestamps(message.content) }
@@ -684,6 +719,9 @@ export async function runCodeActSession(
             });
         }
         try {
+            updateRollingCacheBreakpoint();
+            const emitManifest = Boolean(contextManifest && !manifestEmitted);
+            if (emitManifest) manifestEmitted = true;
             llmResponse = await callLLMWithFallback(messages, configs, {
                 caller: "session-runner",
                 timeoutMs: resolveComponentTimeout("session"),
@@ -691,7 +729,7 @@ export async function runCodeActSession(
                 applyReplyPrompt: true,
                 ...(prefill ? { prefill } : {}),
                 ...(stopSequences ? { stop: stopSequences } : {}),
-                ...(contextManifest ? { contextManifest } : {}),
+                ...(emitManifest ? { contextManifest } : {}),
                 ...(pendingAbortController ? { abortSignal: pendingAbortController.signal } : {}),
             });
         } catch (err: unknown) {
@@ -741,14 +779,21 @@ export async function runCodeActSession(
         // ─── 检测 <end_task> 显式终止标记 ───
         let hasEndTurn = rawAssistantText.includes(END_TURN_MARKER);
 
-        // ─── 防御：代码块 + <end_task> 共存时，剥离 <end_task> ───
-        // 模型有时会急于在代码块后附加 <end_task>，但它还没看到执行结果。
-        // 此处强制忽略，让代码执行后照常回送 observation，模型在下一轮再决定是否结束。
-        const { codeBlocks: probeBlocks } = parseResponse(rawAssistantText);
+        // ─── 代码块 + <end_task> 共存处理 ───
+        // 查询/多步任务不能跳过 observation，因此默认先剥离 <end_task>；
+        // 但若模型在纯发送轮显式附带了完整 [SESSION_DIGEST]...[/SESSION_DIGEST] + <end_task>，
+        // 记录 fastFinishDigest：代码实际执行完且满足全部安全护栏（零错误、真实发出消息、无新消息、无待查 stdout）
+        // 时即可单轮快速结束，省去一整轮冗余的纯摘要 LLM 调用。
+        const { thinking: rawThinking, codeBlocks: probeBlocks } = parseResponse(rawAssistantText);
+        const fastFinishDigest = hasEndTurn && probeBlocks.length === 1
+            ? extractSessionDigestBlock(rawThinking)
+            : null;
         if (hasEndTurn && probeBlocks.length > 0) {
-            log.info(`Turn ${turnNum}: 代码块与 <end_task> 共存，剥离 <end_task>（强制继续）`);
+            if (!fastFinishDigest) {
+                log.info(`Turn ${turnNum}: 代码块与 <end_task> 共存，剥离 <end_task>（强制继续）`);
+            }
             hasEndTurn = false;
-            // 从原文中移除 <end_task> 标记，避免存入 history 成为坏 few-shot 信号
+            // 从原文中移除 <end_task> 标记，避免未通过护栏继续下一轮时存入 history 成为坏 few-shot 信号
             rawAssistantText = rawAssistantText.replace(END_TURN_MARKER, "").trimEnd();
         }
 
@@ -1077,9 +1122,13 @@ export async function runCodeActSession(
         }
 
         // Fix 1: 追加本轮已发送消息确认 + 重复拦截警告到 observation
+        let turnSentCount = 0;
+        let turnDupWarningCount = 0;
         if (sentMessageCollector) {
             const turnSent = sentMessageCollector.drainTurn();
             const turnDupWarnings = sentMessageCollector.drainDuplicateWarnings();
+            turnSentCount = turnSent.length;
+            turnDupWarningCount = turnDupWarnings.length;
             const sentConfirmation = sentMessageCollector.formatAsObservation(turnSent, turnDupWarnings);
             if (sentConfirmation) {
                 observation = observation ? `${observation}\n\n${sentConfirmation}` : sentConfirmation;
@@ -1087,9 +1136,11 @@ export async function runCodeActSession(
         }
 
         let execObsImageParts: ImagePart[] | undefined;
+        let hasPendingObservation = false;
         if (pendingMessagesObservationDrain) {
             const pendingObservation = await pendingMessagesObservationDrain();
             if (pendingObservation) {
+                hasPendingObservation = true;
                 observation = observation ? `${observation}\n\n${pendingObservation.content}` : pendingObservation.content;
                 if (pendingObservation.imageParts?.length) {
                     execObsImageParts = pendingObservation.imageParts;
@@ -1147,6 +1198,39 @@ export async function runCodeActSession(
                 from: oldTimeout,
                 to: effectiveExecuteTimeout,
             });
+        }
+
+        // ─── 单轮纯发送快速结束护栏 ───
+        // 模型已显式写出完整 SESSION_DIGEST + <end_task>，且本轮代码实际执行无误、
+        // 真实发出了消息、无重复拦截、执行期间无新消息、无待查 stdout、未申请延长轮次 →
+        // 立即结束 session，省去一轮纯写摘要的 LLM 往返。
+        const canFastFinishPureSend = Boolean(
+            fastFinishDigest
+            && !executionHadRuntimeError
+            && !interruptedSendPayload
+            && turnSentCount > 0
+            && turnDupWarningCount === 0
+            && !hasPendingObservation
+            && !hasInspectableExecutionOutput(turn.executionResults)
+            && control.extendSteps === 0
+        );
+        if (canFastFinishPureSend && fastFinishDigest) {
+            if (!hasSessionDigest(turn.thinking)) {
+                turn.thinking = turn.thinking
+                    ? `${turn.thinking}\n${fastFinishDigest}`
+                    : fastFinishDigest;
+            }
+            log.info(`Turn ${turnNum}: 纯发送执行成功且已附带 SESSION_DIGEST + <end_task>，单轮快速结束`, {
+                sessionId,
+                sentCount: turnSentCount,
+            });
+            emitProgress({ turn: turnNum, phase: "end", thinking: turn.thinking, isProcessing: false, endReason: "end_turn" });
+            return {
+                sessionId,
+                turns,
+                messages,
+                endReason: "end_turn",
+            };
         }
 
         // ─── <end_task> 检查：代码已执行完毕，终止 session ───

@@ -588,4 +588,37 @@ describe("PostTaskWindowManager", () => {
         assert.equal(callback.postTaskWindow?.followUpCallbackCount, 1);
         manager.dispose();
     });
+
+    it("resolves replyTo sender and replyToText from sentMessages and replyLookup", async () => {
+        const prompt = await formatFollowUpJudgeInput({
+            chatId: "onebot:group:42",
+            chatTitle: "测试QQ群",
+            isDirectMessage: false,
+            recentMessages: [],
+            sentMessages: [{ messageId: "sent-qq-1", text: "我已经把表格发群文件了", timestamp: "2026-05-03T12:00:01.000Z" }],
+            callbacks: [makeCallback({ chatId: "onebot:group:42" })],
+            messages: [
+                {
+                    messageId: "msg-reply-sent",
+                    sender: "Alice",
+                    text: "哪个文件夹里呀？",
+                    timestamp: "2026-05-03T12:00:02.000Z",
+                    replyToMessageId: "sent-qq-1",
+                },
+                {
+                    messageId: "msg-reply-old",
+                    sender: "Bob",
+                    text: "他说得对",
+                    timestamp: "2026-05-03T12:00:03.000Z",
+                    replyToMessageId: "old-msg-99",
+                },
+            ],
+            replyLookup: (_chatId, msgId) => msgId === "old-msg-99"
+                ? { sender: "Charlie", userId: "onebot:333", text: "大家记得核对第三列数据" }
+                : null,
+        });
+
+        assert.match(prompt, /#sent-qq-1: "我已经把表格发群文件了"/);
+        assert.match(prompt, /Charlie \[userId:onebot:333\] #old-msg-99: "大家记得核对第三列数据"/);
+    });
 });

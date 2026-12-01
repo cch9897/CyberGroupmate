@@ -711,8 +711,17 @@ function enrichMessages(
     memory: ConversationsReader,
     rows: MessageSearchResult[],
 ): ConversationMessageResult[] {
+    const chatTitleCache = new Map<string, string>();
+    const getChatTitle = (chatId: string): string => {
+        let title = chatTitleCache.get(chatId);
+        if (title === undefined) {
+            title = resolveChatTitle(memory, chatId);
+            chatTitleCache.set(chatId, title);
+        }
+        return title;
+    };
     return rows.map((row) => {
-        const chatTitle = resolveChatTitle(memory, row.chatId);
+        const chatTitle = getChatTitle(row.chatId);
         const { mediaType: _mediaType, mediaInfo: _mediaInfo, ...publicRow } = row;
         return {
             ...publicRow,
@@ -754,8 +763,17 @@ function enrichTopics(
     memory: ConversationsReader,
     rows: TopicSearchResult[],
 ): ConversationTopicResult[] {
+    const chatTitleCache = new Map<string, string>();
+    const getChatTitle = (chatId: string): string => {
+        let title = chatTitleCache.get(chatId);
+        if (title === undefined) {
+            title = resolveChatTitle(memory, chatId);
+            chatTitleCache.set(chatId, title);
+        }
+        return title;
+    };
     return rows.map((row) => {
-        const chatTitle = resolveChatTitle(memory, row.chatId);
+        const chatTitle = getChatTitle(row.chatId);
         return {
             ...row,
             chatTitle,

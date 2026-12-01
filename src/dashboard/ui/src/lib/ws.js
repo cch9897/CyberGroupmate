@@ -12,27 +12,57 @@ import {
 } from './stores.js';
 import { get } from 'svelte/store';
 
+const BASE_RECONNECT_DELAY_MS = 1000;
+const MAX_RECONNECT_DELAY_MS = 15000;
+
 let ws = null;
+let reconnectTimer = null;
+let reconnectDelay = BASE_RECONNECT_DELAY_MS;
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delay = reconnectDelay;
+  reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectWS();
+  }, delay);
+}
 
 export function connectWS() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
   const token = getToken();
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${protocol}//${location.host}/ws?token=${token}`;
 
-  ws = new WebSocket(url);
+  const socket = new WebSocket(url);
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (ws !== socket) return;
+    reconnectDelay = BASE_RECONNECT_DELAY_MS;
     wsStatus.set('connected');
   };
 
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket) return;
+    ws = null;
     wsStatus.set('disconnected');
-    setTimeout(connectWS, 3000);
+    scheduleReconnect();
   };
 
-  ws.onerror = () => ws.close();
+  socket.onerror = () => {
+    try { socket.close(); } catch { /* ignore */ }
+  };
 
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev) => {
     try {
       const event = JSON.parse(ev.data);
       handleEvent(event);

@@ -365,6 +365,12 @@ function mediaTagFromType(
     switch (mediaType) {
         case "photo": return "[📷 图片]";
         case "sticker": {
+            if (typeof info?.fileId === "string" && info.fileId.startsWith("face:") && options?.text?.includes("[🎭 QQ表情")) {
+                return "";
+            }
+            if (typeof info?.fileId === "string" && info.fileId.startsWith("mface:") && options?.text?.includes("[🎭 商城表情")) {
+                return "";
+            }
             for (const id of stickerLookupCandidates(info, options?.text)) {
                 const cached = options?.stickerDescriptionLookup?.getStickerDescription(id);
                 if (cached) {
@@ -725,9 +731,151 @@ export function formatMessages(
 
 // ─── OpenGraph 富化内部函数 ───
 
+interface OgImageCacheEntry {
+    description?: string;
+    base64?: string;
+    mimeType?: string;
+}
+
 /** OG 封面图 Vision 描述缓存: imageUrl → { description, base64?, mimeType? } */
-const ogImageDescriptionCache = new Map<string, { description?: string; base64?: string; mimeType?: string }>();
+const ogImageDescriptionCache = new Map<string, OgImageCacheEntry>();
 const OG_IMAGE_CACHE_MAX = 200;
+const OG_IMAGE_BASE64_CACHE_MAX_ENTRIES = 20;
+const OG_IMAGE_BASE64_CACHE_MAX_BYTES = 20 * 1024 * 1024; // 20MB
+const OG_IMAGE_CONCURRENCY = 4;
+
+function getOgImageCacheEntry(imageUrl: string): OgImageCacheEntry | undefined {
+    const cached = ogImageDescriptionCache.get(imageUrl);
+    if (!cached) return undefined;
+    // 真 LRU：命中时刷新到末尾
+    ogImageDescriptionCache.delete(imageUrl);
+    ogImageDescriptionCache.set(imageUrl, cached);
+    return cached;
+}
+
+function enforceOgImageBase64Budget(): void {
+    let base64Entries = 0;
+    let base64Bytes = 0;
+    for (const entry of ogImageDescriptionCache.values()) {
+        if (entry.base64) {
+            base64Entries++;
+            base64Bytes += entry.base64.length;
+        }
+    }
+    if (base64Entries <= OG_IMAGE_BASE64_CACHE_MAX_ENTRIES && base64Bytes <= OG_IMAGE_BASE64_CACHE_MAX_BYTES) {
+        return;
+    }
+    // Map 按最旧到最新遍历：从最旧条目剥离 base64，保留文本 description
+    for (const entry of ogImageDescriptionCache.values()) {
+        if (base64Entries <= OG_IMAGE_BASE64_CACHE_MAX_ENTRIES && base64Bytes <= OG_IMAGE_BASE64_CACHE_MAX_BYTES) {
+            break;
+        }
+        if (entry.base64) {
+            base64Bytes -= entry.base64.length;
+            base64Entries--;
+            delete entry.base64;
+            delete entry.mimeType;
+        }
+    }
+}
+
+function setOgImageCacheEntry(
+    imageUrl: string,
+    description: string,
+    options?: { storeBase64?: boolean; base64?: string; mimeType?: string },
+): void {
+    const canCacheBase64 = Boolean(
+        options?.storeBase64
+        && options.base64
+        && options.base64.length <= OG_IMAGE_BASE64_CACHE_MAX_BYTES,
+    );
+    const entry: OgImageCacheEntry = canCacheBase64
+        ? { description, base64: options!.base64, mimeType: options!.mimeType }
+        : { description };
+
+    if (ogImageDescriptionCache.has(imageUrl)) {
+        ogImageDescriptionCache.delete(imageUrl);
+    } else if (ogImageDescriptionCache.size >= OG_IMAGE_CACHE_MAX) {
+        const firstKey = ogImageDescriptionCache.keys().next().value;
+        if (firstKey !== undefined) ogImageDescriptionCache.delete(firstKey);
+    }
+    ogImageDescriptionCache.set(imageUrl, entry);
+
+    if (canCacheBase64) {
+        enforceOgImageBase64Budget();
+    }
+}
+
+async function runWithConcurrency<T>(
+    items: T[],
+    limit: number,
+    worker: (item: T) => Promise<void>,
+): Promise<void> {
+    if (items.length === 0) return;
+    let nextIndex = 0;
+    const workerCount = Math.min(Math.max(1, limit), items.length);
+    await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+            while (true) {
+                const idx = nextIndex++;
+                if (idx >= items.length) break;
+                try {
+                    await worker(items[idx]);
+                } catch {
+                    // Errors are handled inside worker; keep pool alive
+                }
+            }
+        }),
+    );
+}
+
+/** @internal 仅用于测试与诊断 */
+export function clearOgImageDescriptionCache(): void {
+    ogImageDescriptionCache.clear();
+}
+
+/** @internal 仅用于测试与诊断 */
+export function _getOgImageCacheEntryForTest(imageUrl: string): OgImageCacheEntry | undefined {
+    return getOgImageCacheEntry(imageUrl);
+}
+
+/** @internal 仅用于测试与诊断 */
+export function _setOgImageCacheEntryForTest(
+    imageUrl: string,
+    description: string,
+    options?: { storeBase64?: boolean; base64?: string; mimeType?: string },
+): void {
+    setOgImageCacheEntry(imageUrl, description, options);
+}
+
+/** @internal 仅用于测试与诊断 */
+export function getOgImageDescriptionCacheStats(): {
+    size: number;
+    max: number;
+    base64Entries: number;
+    base64Bytes: number;
+    maxBase64Entries: number;
+    maxBase64Bytes: number;
+    keys: string[];
+} {
+    let base64Entries = 0;
+    let base64Bytes = 0;
+    for (const entry of ogImageDescriptionCache.values()) {
+        if (entry.base64) {
+            base64Entries++;
+            base64Bytes += entry.base64.length;
+        }
+    }
+    return {
+        size: ogImageDescriptionCache.size,
+        max: OG_IMAGE_CACHE_MAX,
+        base64Entries,
+        base64Bytes,
+        maxBase64Entries: OG_IMAGE_BASE64_CACHE_MAX_ENTRIES,
+        maxBase64Bytes: OG_IMAGE_BASE64_CACHE_MAX_BYTES,
+        keys: [...ogImageDescriptionCache.keys()],
+    };
+}
 
 
 /**
@@ -768,7 +916,7 @@ async function enrichWithOpenGraph(
             ? [options.visionLlmConfig]
             : (isPathA ? [options.llmConfig] : undefined);
 
-    // 4. 对有封面图的 OG 结果进行 Vision 描述 + 下载
+    // 4. 对有封面图的 OG 结果进行 Vision 描述 + 下载（受限于并发数 OG_IMAGE_CONCURRENCY）
     const imageDescriptions = new Map<string, { description?: string; base64?: string; mimeType?: string }>();
     const imageUrls = [...ogResults.values()]
         .filter(og => og.imageUrl)
@@ -776,14 +924,14 @@ async function enrichWithOpenGraph(
     const uniqueImageUrls = [...new Set(imageUrls)];
 
     if (uniqueImageUrls.length > 0 && visionLlmConfigs?.length) {
-        const imageTasks = uniqueImageUrls.map(async (imageUrl) => {
-            // 缓存命中
-            const cached = ogImageDescriptionCache.get(imageUrl);
+        await runWithConcurrency(uniqueImageUrls, OG_IMAGE_CONCURRENCY, async (imageUrl) => {
+            // 缓存命中（真 LRU 刷新）
+            const cached = getOgImageCacheEntry(imageUrl);
             if (cached) {
                 log.debug("OG 封面图 Vision 缓存命中", { imageUrl });
                 imageDescriptions.set(imageUrl, {
                     description: cached.description,
-                    // Path A: 需要 base64 时从缓存取（缓存可能在非 Path A 下写入，此时无 base64）
+                    // Path A: 需要 base64 时从缓存取（缓存可能在非 Path A 下写入，或因预算被剥离 base64）
                     base64: isPathA ? cached.base64 : undefined,
                     mimeType: isPathA ? cached.mimeType : undefined,
                 });
@@ -807,18 +955,12 @@ async function enrichWithOpenGraph(
                 const response = await callLLMWithFallback(visionMessages, visionLlmConfigs, { caller: "og-vision", timeoutMs: resolveComponentTimeout("vision") });
                 const description = response.content.trim();
 
-                const entry = {
-                    description,
+                // 仅在 Path A 下缓存 base64（并受条目数与总字节上限约束），非 Path A 仅存文本描述
+                setOgImageCacheEntry(imageUrl, description, {
+                    storeBase64: isPathA,
                     base64: b64,
                     mimeType: downloaded.mimeType,
-                };
-
-                // 写入缓存（LRU 淘汰）
-                if (ogImageDescriptionCache.size >= OG_IMAGE_CACHE_MAX) {
-                    const firstKey = ogImageDescriptionCache.keys().next().value;
-                    if (firstKey) ogImageDescriptionCache.delete(firstKey);
-                }
-                ogImageDescriptionCache.set(imageUrl, entry);
+                });
 
                 imageDescriptions.set(imageUrl, {
                     description,
@@ -829,7 +971,6 @@ async function enrichWithOpenGraph(
                 log.debug("OG 封面图 Vision 描述失败", { imageUrl, error: String(err).slice(0, 200) });
             }
         });
-        await Promise.allSettled(imageTasks);
     }
 
     // 5. 将 OG 结果写回 messages

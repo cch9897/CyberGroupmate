@@ -1,5 +1,5 @@
 import type { ChildProcess } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { createLogger } from "../core/logger.js";
 import { getHarnessHome, getHarnessInstructionPath } from "./home.js";
@@ -79,6 +79,8 @@ export class HarnessManager {
     private cleanupTimer: ReturnType<typeof setInterval> | null = null;
     // 攒批用的 relaunch 延迟器：挂起时新入队通知不再立即 launch，等 debounce 窗口一起带走
     private relaunchTimer: ReturnType<typeof setTimeout> | null = null;
+    // 失败重试延迟器：shutdown 时必须清理，避免悬挂 timer
+    private retryTimer: ReturnType<typeof setTimeout> | null = null;
     // 持久化的「上次成功做梦起始时间」：history 被轮转/清空后仍能守住 sinceTs 基线
     private persistedLastSuccessAt: number | null = null;
     onSpawnFailure?: (error: string, pendingCount: number) => void;
@@ -225,6 +227,24 @@ export class HarnessManager {
         return run ? this.cloneRun(run) : null;
     }
 
+    /** 轻量级当前运行摘要（不深拷贝 events，适用于高频状态轮询） */
+    getCurrentRunSummary(): HarnessRunRecord | null {
+        return this.currentRun ? { ...this.summarizeRun(this.currentRun), events: [] } : null;
+    }
+
+    /** 轻量级最近运行列表摘要（不深拷贝 events） */
+    getRecentRunSummaries(limit = 20): HarnessRunRecord[] {
+        const runs = [...this.history].reverse().slice(0, Math.max(0, limit));
+        return runs.map((run) => ({ ...this.summarizeRun(run), events: [] }));
+    }
+
+    /** 轻量级单条运行元信息（不深拷贝 events） */
+    getRunMeta(runId: string): HarnessRunRecord | null {
+        if (this.currentRun?.id === runId) return { ...this.summarizeRun(this.currentRun), events: [] };
+        const run = this.history.find((item) => item.id === runId);
+        return run ? { ...this.summarizeRun(run), events: [] } : null;
+    }
+
     async shutdown(): Promise<void> {
         this.shuttingDown = true;
         if (this.cleanupTimer) {
@@ -235,19 +255,38 @@ export class HarnessManager {
             clearTimeout(this.relaunchTimer);
             this.relaunchTimer = null;
         }
+        if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+        }
         if (this.child) {
-            log.info("shutdown: killing harness process");
-            this.child.kill("SIGTERM");
-            await new Promise<void>((resolve) => {
-                const timer = setTimeout(() => {
-                    this.child?.kill("SIGKILL");
-                    resolve();
-                }, 10_000);
-                this.child?.once("exit", () => {
-                    clearTimeout(timer);
-                    resolve();
+            const child = this.child;
+            const alreadyExited = child.exitCode != null || child.signalCode != null;
+            if (!alreadyExited) {
+                log.info("shutdown: killing harness process");
+                await new Promise<void>((resolve) => {
+                    let settled = false;
+                    const finish = () => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        child.off("exit", finish);
+                        child.off("close", finish);
+                        resolve();
+                    };
+                    const timer = setTimeout(() => {
+                        child.kill("SIGKILL");
+                        finish();
+                    }, 10_000);
+                    if (timer.unref) timer.unref();
+                    child.once("exit", finish);
+                    child.once("close", finish);
+                    child.kill("SIGTERM");
+                    if (child.exitCode != null || child.signalCode != null) {
+                        finish();
+                    }
                 });
-            });
+            }
             this.child = null;
             this.running = false;
         }
@@ -325,7 +364,7 @@ export class HarnessManager {
 
             this.collectOutput(this.child, record, () => { receivedResult = true; });
 
-            this.child.once("exit", (code) => {
+            this.child.once("close", (code) => {
                 record.endedAt = Date.now();
                 record.exitCode = code;
                 record.durationMs = record.durationMs ?? (record.endedAt - record.startedAt);
@@ -343,8 +382,7 @@ export class HarnessManager {
                     return;
                 }
 
-                this.history.push(record);
-                if (this.history.length > 50) this.history.shift();
+                this.pushHistory(record);
 
                 if (code === 0 || this.shuttingDown) {
                     this.consecutiveFailures = 0;
@@ -373,6 +411,15 @@ export class HarnessManager {
         }
     }
 
+    private pushHistory(record: HarnessRunRecord): void {
+        // 已落盘的已完成运行不再在内存中保留上千条事件对象（详情页按需读 JSONL 文件）
+        if (record.logPath && existsSync(record.logPath)) {
+            record.events = [];
+        }
+        this.history.push(record);
+        if (this.history.length > 50) this.history.shift();
+    }
+
     private scheduleRelaunch(): void {
         if (this.relaunchTimer) clearTimeout(this.relaunchTimer);
         this.relaunchTimer = setTimeout(() => {
@@ -391,8 +438,7 @@ export class HarnessManager {
         if (!record.endedAt) record.endedAt = Date.now();
         if (record.exitCode == null) record.exitCode = -1;
         if (record.durationMs == null) record.durationMs = record.endedAt - record.startedAt;
-        this.history.push(record);
-        if (this.history.length > 50) this.history.shift();
+        this.pushHistory(record);
         this.child = null;
         this.running = false;
         this.currentRun = null;
@@ -403,11 +449,14 @@ export class HarnessManager {
         if (!this.shuttingDown && this.pendingQueue.length > 0 && this.consecutiveFailures <= 3) {
             const delaySec = Math.min(30, 5 * Math.pow(2, this.consecutiveFailures - 1));
             log.info("launch: scheduling retry", { delaySec, attempt: this.consecutiveFailures });
-            setTimeout(() => {
+            if (this.retryTimer) clearTimeout(this.retryTimer);
+            this.retryTimer = setTimeout(() => {
+                this.retryTimer = null;
                 if (!this.shuttingDown && !this.running && this.pendingQueue.length > 0) {
                     void this.launch();
                 }
             }, delaySec * 1000);
+            if (this.retryTimer.unref) this.retryTimer.unref();
         }
     }
 
@@ -587,7 +636,7 @@ export class HarnessManager {
             pendingCount: 0,
             harness: this.config.launcher.name,
             logPath,
-            events: events.slice(-1000), // 与运行期内存上限一致；详情仍从文件读取
+            events: [], // 磁盘 JSONL 已有完整日志，详情按需读取，避免常驻内存
             eventCount: events.length,
         };
 
@@ -774,7 +823,7 @@ export class HarnessManager {
             stdoutBuffer = lines.pop() ?? "";
             for (const line of lines) processLine(line);
         });
-        child.once("exit", () => {
+        child.once("close", () => {
             if (stdoutBuffer.trim()) processLine(stdoutBuffer);
             stdoutBuffer = "";
             if (stderrTail.trim()) record.stderrTail = stderrTail.trim().slice(-500);

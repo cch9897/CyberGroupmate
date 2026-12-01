@@ -21,8 +21,11 @@ import type { StickerSendPolicy } from "../core/sticker-send-policy.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+
+const execFileAsync = promisify(execFile);
 import { Long } from "@mtcute/node";
 import { TelegramBotApiClient } from "./telegram-bot-api-client.js";
 import { isAllowedTelegramMtcutePassthroughMethod, isBlockedTelegramMtcuteNativeMethod } from "../core/telegram-mtcute-passthrough.js";
@@ -496,6 +499,7 @@ export class TelegramAdapter implements PlatformAdapter {
 
         this.client = null;
         this.selfUser = null;
+        this.resolvedPeers.clear();
     }
 
     /**
@@ -726,6 +730,7 @@ export class TelegramAdapter implements PlatformAdapter {
         const client = this.client;
         this.client = null;
         this.selfUser = null;
+        this.resolvedPeers.clear();
         if (!client) return;
 
         try {
@@ -1075,7 +1080,7 @@ export class TelegramAdapter implements PlatformAdapter {
                 const stickerPath = this.mediaDownloader.getExistingPath(uniqueFileId);
                 if (!stickerPath) throw new Error(`sendSticker: 未找到贴纸文件 uniqueFileId=${uniqueFileId}`);
                 if (!fs.existsSync(stickerPath)) throw new Error(`sendSticker: 文件不存在 ${stickerPath}`);
-                const preparedSticker = this.prepareOutgoingStickerForTelegram(stickerPath);
+                const preparedSticker = await this.prepareOutgoingStickerForTelegram(stickerPath);
                 const stickerOpts = args[2] ?? undefined;
                 if (preparedSticker.kind === "video" || preparedSticker.kind === "animated") {
                     try {
@@ -2047,7 +2052,7 @@ export class TelegramAdapter implements PlatformAdapter {
         }
     }
 
-    private prepareOutgoingStickerForTelegram(sourcePath: string): PreparedTelegramSticker {
+    private async prepareOutgoingStickerForTelegram(sourcePath: string): Promise<PreparedTelegramSticker> {
         const lowerPath = sourcePath.toLowerCase();
         if (lowerPath.endsWith(".tgs")) {
             return {
@@ -2075,9 +2080,9 @@ export class TelegramAdapter implements PlatformAdapter {
             };
         }
 
-        if (this.isAnimatedStickerSource(sourcePath)) {
+        if (await this.isAnimatedStickerSource(sourcePath)) {
             try {
-                const webmPath = this.convertStickerAnimationToTelegramWebm(sourcePath);
+                const webmPath = await this.convertStickerAnimationToTelegramWebm(sourcePath);
                 return {
                     kind: "video",
                     path: webmPath,
@@ -2092,7 +2097,7 @@ export class TelegramAdapter implements PlatformAdapter {
             }
         }
 
-        const webpPath = this.convertStickerImageToTelegramWebp(sourcePath);
+        const webpPath = await this.convertStickerImageToTelegramWebp(sourcePath);
         return {
             kind: "static",
             path: webpPath,
@@ -2106,7 +2111,7 @@ export class TelegramAdapter implements PlatformAdapter {
         const fallbackSourcePath = sourcePath.toLowerCase().endsWith(".tgs")
             ? await this.renderTgsStickerFirstFrameToPng(sourcePath)
             : sourcePath;
-        const webpPath = this.convertStickerImageToTelegramWebp(fallbackSourcePath);
+        const webpPath = await this.convertStickerImageToTelegramWebp(fallbackSourcePath);
         return {
             kind: "static",
             path: webpPath,
@@ -2116,7 +2121,7 @@ export class TelegramAdapter implements PlatformAdapter {
         };
     }
 
-    private convertStickerImageToTelegramWebp(sourcePath: string): string {
+    private async convertStickerImageToTelegramWebp(sourcePath: string): Promise<string> {
         const outPath = this.outgoingTelegramStickerPath(sourcePath, "static-webp-v1", ".webp");
         if (this.hasUsableFile(outPath)) return outPath;
 
@@ -2129,7 +2134,7 @@ export class TelegramAdapter implements PlatformAdapter {
         let lastError: unknown;
         for (const attempt of attempts) {
             try {
-                execFileSync("ffmpeg", [
+                await execFileAsync("ffmpeg", [
                     "-hide_banner", "-loglevel", "error",
                     "-y",
                     "-i", sourcePath,
@@ -2156,7 +2161,7 @@ export class TelegramAdapter implements PlatformAdapter {
         throw new Error(`sendSticker: 贴纸转 WebP 失败: ${String(lastError ?? "unknown error").slice(0, 200)}`);
     }
 
-    private convertStickerAnimationToTelegramWebm(sourcePath: string): string {
+    private async convertStickerAnimationToTelegramWebm(sourcePath: string): Promise<string> {
         const outPath = this.outgoingTelegramStickerPath(sourcePath, "animated-webm-v1", ".webm");
         if (this.hasUsableFile(outPath)) return outPath;
 
@@ -2174,7 +2179,7 @@ export class TelegramAdapter implements PlatformAdapter {
                     "scale=max(2\\,trunc(iw/2)*2):max(2\\,trunc(ih/2)*2)",
                     "format=yuva420p",
                 ].join(",");
-                execFileSync("ffmpeg", [
+                await execFileAsync("ffmpeg", [
                     "-hide_banner", "-loglevel", "error",
                     "-y",
                     "-t", "3",
@@ -2225,7 +2230,7 @@ export class TelegramAdapter implements PlatformAdapter {
             },
         ];
         if (sticker.kind === "video") {
-            const metadata = this.probeVideoMetadata(sticker.path);
+            const metadata = await this.probeVideoMetadata(sticker.path);
             attributes.push({
                 _: "documentAttributeVideo",
                 duration: metadata.duration ?? 0,
@@ -2276,9 +2281,9 @@ export class TelegramAdapter implements PlatformAdapter {
         return outPath;
     }
 
-    private isAnimatedStickerSource(sourcePath: string): boolean {
+    private async isAnimatedStickerSource(sourcePath: string): Promise<boolean> {
         try {
-            const raw = execFileSync("ffprobe", [
+            const { stdout } = await execFileAsync("ffprobe", [
                 "-v", "error",
                 "-select_streams", "v:0",
                 "-count_frames",
@@ -2288,7 +2293,8 @@ export class TelegramAdapter implements PlatformAdapter {
             ], {
                 timeout: 5000,
                 maxBuffer: 1024 * 1024,
-            }).toString().trim();
+            });
+            const raw = String(stdout ?? "").trim();
             const frames = Number(raw.split(/\s+/)[0]);
             return Number.isFinite(frames) ? frames > 1 : sourcePath.toLowerCase().endsWith(".gif");
         } catch {
@@ -2296,9 +2302,9 @@ export class TelegramAdapter implements PlatformAdapter {
         }
     }
 
-    private probeVideoMetadata(filePath: string): { width?: number; height?: number; duration?: number } {
+    private async probeVideoMetadata(filePath: string): Promise<{ width?: number; height?: number; duration?: number }> {
         try {
-            const raw = execFileSync("ffprobe", [
+            const { stdout } = await execFileAsync("ffprobe", [
                 "-v", "error",
                 "-select_streams", "v:0",
                 "-show_entries", "stream=width,height,duration",
@@ -2307,7 +2313,8 @@ export class TelegramAdapter implements PlatformAdapter {
             ], {
                 timeout: 5000,
                 maxBuffer: 1024 * 1024,
-            }).toString();
+            });
+            const raw = String(stdout ?? "");
             const parsed = JSON.parse(raw) as { streams?: Array<{ width?: number; height?: number; duration?: string | number }> };
             const stream = parsed.streams?.[0];
             if (!stream) return {};
@@ -2580,8 +2587,11 @@ export class TelegramAdapter implements PlatformAdapter {
         return out;
     }
 
-    /** 已解析的 peer 缓存（避免重复解析）。key 带类型前缀，避免手机号/数字 ID 混淆。 */
+    /** 已解析的 peer 缓存（LRU 上限，避免重复解析或跨重连泄漏）。key 带类型前缀，避免手机号/数字 ID 混淆。 */
+    private static readonly RESOLVED_PEERS_MAX = 3000;
+    private static readonly MEDIA_DOWNLOAD_TIMEOUT_MS = 20_000;
     private resolvedPeers = new Map<string, unknown>();
+    private mediaDownloadTimeoutMs = TelegramAdapter.MEDIA_DOWNLOAD_TIMEOUT_MS;
 
     /**
      * 确保 peer 在 mtcute 内部缓存中已解析。
@@ -2600,10 +2610,13 @@ export class TelegramAdapter implements PlatformAdapter {
         if (this.config.mode === "bot_api") return peer;
         this.rememberPeerObject(rawPeer);
 
-        // 检查本地缓存
+        // 检查本地缓存（命中刷新 LRU 顺序）
         const cacheKey = this.peerCacheKey(peer, options.kind);
         if (cacheKey && this.resolvedPeers.has(cacheKey)) {
-            return this.resolvedPeers.get(cacheKey)!;
+            const cached = this.resolvedPeers.get(cacheKey)!;
+            this.resolvedPeers.delete(cacheKey);
+            this.resolvedPeers.set(cacheKey, cached);
+            return cached;
         }
 
         const isPhone = this.isPhonePeer(peer, options.kind);
@@ -2801,7 +2814,14 @@ export class TelegramAdapter implements PlatformAdapter {
 
     private rememberResolvedPeer(peerId: unknown, resolved: unknown, kind?: MeetPeerOptions["kind"]): void {
         const key = this.peerCacheKey(this.normalizePeerArg(peerId, kind), kind);
-        if (key) this.resolvedPeers.set(key, resolved);
+        if (!key) return;
+        if (this.resolvedPeers.has(key)) {
+            this.resolvedPeers.delete(key);
+        } else if (this.resolvedPeers.size >= TelegramAdapter.RESOLVED_PEERS_MAX) {
+            const oldestKey = this.resolvedPeers.keys().next().value;
+            if (oldestKey !== undefined) this.resolvedPeers.delete(oldestKey);
+        }
+        this.resolvedPeers.set(key, resolved);
     }
 
     private rememberPeerObject(peer: any): void {
@@ -2851,6 +2871,28 @@ export class TelegramAdapter implements PlatformAdapter {
         ].join("\n");
     }
 
+    private async downloadAsBufferWithTimeout(location: unknown): Promise<Uint8Array> {
+        if (!this.client?.downloadAsBuffer) {
+            throw new Error("downloadMedia: current Telegram client does not support downloadAsBuffer");
+        }
+        const timeoutMs = this.mediaDownloadTimeoutMs;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(
+                () => reject(new Error(`downloadMedia: Telegram downloadAsBuffer timeout after ${timeoutMs}ms`)),
+                timeoutMs,
+            );
+        });
+        try {
+            return await Promise.race([
+                this.client.downloadAsBuffer(location),
+                timeout,
+            ]);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    }
+
     private async downloadMediaBuffer(
         fileIdOrMedia: unknown,
         chatId?: unknown,
@@ -2873,7 +2915,7 @@ export class TelegramAdapter implements PlatformAdapter {
         const downloadLocation = this.hydrateMtcuteArg(fileIdOrMedia);
 
         try {
-            const uint8 = await this.client.downloadAsBuffer(downloadLocation);
+            const uint8 = await this.downloadAsBufferWithTimeout(downloadLocation);
             const buffer = Buffer.from(uint8);
             if (uniqueFileId) this.mediaCache.set(uniqueFileId, buffer);
             return buffer;
@@ -2910,7 +2952,7 @@ export class TelegramAdapter implements PlatformAdapter {
                 log.info("downloadMedia: refetch 成功，重试下载", {
                     freshFileId: freshFileId ? freshFileId.slice(0, 30) + "..." : "media-object",
                 });
-                const uint8 = await this.client.downloadAsBuffer(this.hydrateMtcuteArg(freshMedia ?? freshFileId));
+                const uint8 = await this.downloadAsBufferWithTimeout(this.hydrateMtcuteArg(freshMedia ?? freshFileId));
                 const buffer = Buffer.from(uint8);
                 if (uniqueFileId) this.mediaCache.set(uniqueFileId, buffer);
                 return buffer;

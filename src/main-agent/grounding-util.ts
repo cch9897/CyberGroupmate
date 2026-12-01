@@ -22,6 +22,66 @@ import type { LLMCallEvent, LLMResponseEvent } from "../core/llm.js";
 
 const log = createLogger("grounding");
 
+const DEFAULT_GROUNDING_TIMEOUT_MS = 8_000;
+const GROUNDING_BACKOFF_INITIAL_MS = 60_000;
+const GROUNDING_BACKOFF_MAX_MS = 5 * 60_000;
+
+interface GroundingBackoffState {
+    consecutiveFailures: number;
+    openUntil: number;
+}
+
+const groundingBackoffByKey = new Map<string, GroundingBackoffState>();
+
+function groundingEndpointKey(config: GroundingConfig): string {
+    return `${config.provider}::${config.baseUrl ?? ""}::${config.model ?? ""}`;
+}
+
+export function resetGroundingBackoff(): void {
+    groundingBackoffByKey.clear();
+}
+
+function recordGroundingSuccess(key: string): void {
+    groundingBackoffByKey.delete(key);
+}
+
+function recordGroundingFailure(key: string): number {
+    const prev = groundingBackoffByKey.get(key);
+    const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1;
+    const backoffMs = Math.min(
+        GROUNDING_BACKOFF_INITIAL_MS * Math.pow(2, consecutiveFailures - 1),
+        GROUNDING_BACKOFF_MAX_MS,
+    );
+    groundingBackoffByKey.set(key, {
+        consecutiveFailures,
+        openUntil: Date.now() + backoffMs,
+    });
+    return backoffMs;
+}
+
+function getRemainingBackoffMs(key: string): number {
+    const state = groundingBackoffByKey.get(key);
+    if (!state) return 0;
+    return Math.max(0, state.openUntil - Date.now());
+}
+
+function resolveGroundingTimeoutMs(config: GroundingConfig): number {
+    return typeof config.timeoutMs === "number" && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
+        ? Math.floor(config.timeoutMs)
+        : DEFAULT_GROUNDING_TIMEOUT_MS;
+}
+
+function withGroundingTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timeout after ${timeoutMs}ms`)), timeoutMs);
+        if (timer.unref) timer.unref();
+    });
+    return Promise.race([promise, timeout]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+}
+
 let _groundingCallId = 0;
 function nextGroundingCallId(): string {
     return `grounding_${Date.now()}_${++_groundingCallId}`;
@@ -120,13 +180,20 @@ async function callGoogleGrounding(
         llmEvents.emit("llm:call", callEvent);
     }
 
-    const response = await ai.models.generateContent({
-        model,
-        contents: [{ role: "user", parts: [{ text: promptText }] }],
-        config: {
-            tools: [{ googleSearch: {} }],
-        },
-    });
+    const timeoutMs = resolveGroundingTimeoutMs(config);
+    const abortSignal = AbortSignal.timeout(timeoutMs);
+    const response = await withGroundingTimeout(
+        ai.models.generateContent({
+            model,
+            contents: [{ role: "user", parts: [{ text: promptText }] }],
+            config: {
+                tools: [{ googleSearch: {} }],
+                abortSignal,
+            },
+        }),
+        timeoutMs,
+        "Google Grounding",
+    );
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
 
     // Guardrail: 检查是否真的使用了 Google Search
@@ -215,6 +282,7 @@ async function callGrokGrounding(
         llmEvents.emit("llm:call", callEvent);
     }
 
+    const timeoutMs = resolveGroundingTimeoutMs(config);
     const response = await fetch(`${baseUrl}/responses`, {
         method: "POST",
         headers: {
@@ -228,6 +296,7 @@ async function callGrokGrounding(
             ],
             tools: [{ type: "web_search" }],
         }),
+        signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (!response.ok) {
@@ -377,6 +446,7 @@ async function callCustomGrounding(
         llmEvents.emit("llm:call", callEvent);
     }
 
+    const timeoutMs = resolveGroundingTimeoutMs(config);
     const response = await fetch(`${baseUrl}/chat/completions`, {
         method: "POST",
         headers: {
@@ -388,6 +458,7 @@ async function callCustomGrounding(
             messages: [{ role: "user", content: promptText }],
             web_search_options: { search_context_size: "medium" },
         }),
+        signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (!response.ok) {
@@ -497,6 +568,16 @@ export async function runParallelGrounding(
     activePersons?: Array<{ displayName: string; userId?: string; username?: string }>,
 ): Promise<string | undefined> {
 
+    const endpointKey = groundingEndpointKey(config);
+    const remainingBackoffMs = getRemainingBackoffMs(endpointKey);
+    if (remainingBackoffMs > 0) {
+        log.debug("Grounding 处于失败退避期，快速跳过", {
+            provider: config.provider,
+            remainingMs: remainingBackoffMs,
+        });
+        return undefined;
+    }
+
     // 1. 隐私脱敏
     const sanitizedText = sanitizeForGrounding(messagesText, activePersons);
     if (!sanitizedText || sanitizedText.length < 10) {
@@ -508,19 +589,24 @@ export async function runParallelGrounding(
 
     // 3. 根据 provider 分发
     try {
+        let result: string | undefined;
         if (config.provider === "google") {
-            return await callGoogleGrounding(config, promptText);
+            result = await callGoogleGrounding(config, promptText);
         } else if (config.provider === "grok") {
-            return await callGrokGrounding(config, promptText);
+            result = await callGrokGrounding(config, promptText);
         } else if (config.provider === "custom") {
-            return await callCustomGrounding(config, promptText);
+            result = await callCustomGrounding(config, promptText);
         } else {
             log.warn("未知 Grounding provider", { provider: config.provider });
             return undefined;
         }
+        recordGroundingSuccess(endpointKey);
+        return result;
     } catch (err) {
-        log.warn("Grounding 执行失败", {
+        const backoffMs = recordGroundingFailure(endpointKey);
+        log.warn("Grounding 执行失败，进入退避冷却", {
             provider: config.provider,
+            backoffMs,
             error: String(err).slice(0, 300),
         });
         return undefined;

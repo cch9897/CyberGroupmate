@@ -7,6 +7,7 @@ import { buildHarnessEnv, getHarnessHome, getHarnessInstructionPath, writeHarnes
 import { HarnessManager } from "../src/harness/manager.js";
 import { serializeClaudeMcpConfig, serializeCodexMcpConfig, serializeCopilotMcpConfig } from "../src/harness/mcp-config.js";
 import { buildSystemPrompt, buildTaskPrompt, renderPendingFile, selectPendingNotifications } from "../src/harness/prompt.js";
+import { saveOverride, deleteOverride } from "../src/core/prompt-loader.js";
 import type { HarnessLaunchOptions, HarnessMcpConfig } from "../src/harness/types.js";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -156,6 +157,18 @@ describe("Harness prompt and user home handling", () => {
         }
     });
 
+    it("loads dreaming-mode.md through prompt-loader so overrides take effect", () => {
+        const relPath = "harness/dreaming-mode.md";
+        const marker = "OVERRIDE_DREAMING_MODE_MARKER_TEST";
+        saveOverride(relPath, `# 覆盖测试\n\n${marker}\n`);
+        try {
+            const systemPrompt = buildSystemPrompt(process.cwd(), { name: "D酱", description: "测试。" });
+            assert.match(systemPrompt, new RegExp(marker));
+        } finally {
+            deleteOverride(relPath);
+        }
+    });
+
     it("renders non-string notification content as JSON instead of [object Object]", () => {
         const pending = [
             // 模拟对象式调用漏过投递侧校验时的载荷形状
@@ -230,8 +243,12 @@ function createTestManager(root: string, overrides?: {
 }) {
     const fakeChild = new EventEmitter() as EventEmitter & ChildProcess;
     (fakeChild as { pid?: number }).pid = 424242;
+    (fakeChild as { exitCode: number | null }).exitCode = null;
+    (fakeChild as { signalCode: NodeJS.Signals | null }).signalCode = null;
     fakeChild.kill = () => {
+        (fakeChild as { exitCode: number | null }).exitCode = 0;
         fakeChild.emit("exit", 0, null);
+        fakeChild.emit("close", 0, null);
         return true;
     };
     const manager = new HarnessManager({
@@ -315,6 +332,7 @@ describe("Harness idle throttling and relaunch debounce", () => {
             manager.enqueue({ content: "第二条通知", source: "meta" });
 
             fakeChild.emit("exit", 0, null);
+            fakeChild.emit("close", 0, null);
             await new Promise((resolve) => setTimeout(resolve, 20));
 
             assert.equal(manager.isRunning, false);
@@ -386,6 +404,7 @@ describe("Harness last-success baseline persistence", () => {
             assert.equal(manager.isRunning, true);
 
             fakeChild.emit("exit", 0, null);
+            fakeChild.emit("close", 0, null);
             await new Promise((resolve) => setTimeout(resolve, 20));
 
             const file = join(root, "workspace", "harness-last-success.json");

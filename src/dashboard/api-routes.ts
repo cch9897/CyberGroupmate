@@ -4,9 +4,11 @@
  * All routes require ?token= query param matching config (handled by middleware).
  */
 
-import { Router } from "express";
+import { Router, type Response } from "express";
 import * as fs from "node:fs";
 import { join } from "node:path";
+import { Readable, pipeline } from "node:stream";
+import { createGzip } from "node:zlib";
 import type { DashboardDeps } from "./types.js";
 import type { EventBridge } from "./event-bridge.js";
 import { userGate } from "../adapter/user-gate.js";
@@ -46,7 +48,51 @@ import { runParallelGrounding } from "../main-agent/grounding-util.js";
 const log = createLogger("dashboard-api");
 const SKILLS_ROOT = join(process.cwd(), "workspace", "skills");
 const DEBUG_EXECUTION_LOCKS = new Set<string>();
+export const MAX_DYNAMIC_STICKER_PREVIEW_CACHE = 200;
 const dynamicStickerPreviewCache = new Map<string, { mtimeMs: number; buffer: Buffer }>();
+
+export function setDynamicStickerPreviewCacheEntry(filePath: string, entry: { mtimeMs: number; buffer: Buffer }): void {
+    if (dynamicStickerPreviewCache.has(filePath)) {
+        dynamicStickerPreviewCache.delete(filePath);
+    } else if (dynamicStickerPreviewCache.size >= MAX_DYNAMIC_STICKER_PREVIEW_CACHE) {
+        const oldestKey = dynamicStickerPreviewCache.keys().next().value;
+        if (oldestKey !== undefined) dynamicStickerPreviewCache.delete(oldestKey);
+    }
+    dynamicStickerPreviewCache.set(filePath, entry);
+}
+
+export function getDynamicStickerPreviewCacheEntry(filePath: string): { mtimeMs: number; buffer: Buffer } | undefined {
+    const cached = dynamicStickerPreviewCache.get(filePath);
+    if (!cached) return undefined;
+    // Refresh LRU recency
+    dynamicStickerPreviewCache.delete(filePath);
+    dynamicStickerPreviewCache.set(filePath, cached);
+    return cached;
+}
+
+export function getDynamicStickerPreviewCacheSize(): number {
+    return dynamicStickerPreviewCache.size;
+}
+
+export function clearDynamicStickerPreviewCache(): void {
+    dynamicStickerPreviewCache.clear();
+}
+
+function streamFileToResponse(filePath: string, res: Response): void {
+    const readStream = fs.createReadStream(filePath);
+    pipeline(readStream, res, (err) => {
+        if (!err) return;
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ERR_STREAM_PREMATURE_CLOSE" || res.destroyed) return;
+        log.warn("文件流输出失败", { filePath, error: String(err) });
+        if (!res.headersSent) {
+            const status = code === "ENOENT" ? 404 : 500;
+            res.status(status).json({ error: status === 404 ? "file not found" : String(err) });
+        } else if (!res.writableEnded) {
+            res.destroy();
+        }
+    });
+}
 
 const DEFAULT_CODEACT_DEBUG_TIMEOUT_MS = 30_000;
 const MAX_CODEACT_DEBUG_TIMEOUT_MS = 120_000;
@@ -132,14 +178,14 @@ function isTgsStickerFile(filePath: string): boolean {
 
 async function renderDynamicStickerPreview(filePath: string): Promise<Buffer> {
     const stat = fs.statSync(filePath);
-    const cached = dynamicStickerPreviewCache.get(filePath);
+    const cached = getDynamicStickerPreviewCacheEntry(filePath);
     if (cached?.mtimeMs === stat.mtimeMs) return cached.buffer;
 
     const raw = fs.readFileSync(filePath);
     const frames = await extractAnimatedStickerFrames(raw, isTgsStickerFile(filePath), 1);
     const buffer = frames[0];
     if (!buffer) throw new Error("dynamic sticker preview produced no frames");
-    dynamicStickerPreviewCache.set(filePath, { mtimeMs: stat.mtimeMs, buffer });
+    setDynamicStickerPreviewCacheEntry(filePath, { mtimeMs: stat.mtimeMs, buffer });
     return buffer;
 }
 
@@ -784,46 +830,108 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
         const offset = Math.max(parseInt(qs(req.query.offset)) || 0, 0);
         const sub = deps.subagentManager.get(chatId);
 
-        // 1) Pipeline in-memory topics
-        const pipelineTopics = sub ? sub.topicRegistry.getByChat(chatId) : [];
-        const pipelineIds = new Set(pipelineTopics.map((t: any) => t.id));
+        const parseTs = (value: unknown): number => {
+            if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+            if (!value) return 0;
+            const ms = new Date(String(value)).getTime();
+            return Number.isFinite(ms) ? ms : 0;
+        };
 
-        // 2) Historical topics from SQLite (all time, no 7-day limit)
-        const db = (deps.memory as any).db;
-        let historyTopics: any[] = [];
-        if (db) {
-            try {
-                const rows = db.prepare(
-                    "SELECT * FROM topics WHERE chat_id = ? ORDER BY started_at DESC"
-                ).all(chatId) as Record<string, unknown>[];
-                historyTopics = rows.map((row: Record<string, unknown>) => ({
-                    id: row.id, pipelineTopicId: row.pipeline_topic_id,
-                    label: row.label, summary: row.summary,
-                    state: row.ended_at ? "ARCHIVED" : "ACTIVE",
-                    keywords: fromJSONSafe(row.keywords as string),
-                    participants: fromJSONSafe(row.participants as string),
-                    messageRange: { messageIds: fromJSONSafe(row.message_ids as string) },
-                    sentiment: row.sentiment, startedAt: row.started_at, endedAt: row.ended_at,
-                }));
-            } catch { }
-        } else {
-            // Fallback to getTopicsSince if db not directly accessible
-            const since = new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString();
-            try { historyTopics = deps.memory.getTopicsSince(chatId, since); } catch { }
-        }
-
-        // Merge: pipeline topics first, then history topics not already in pipeline
-        const allTopics: Record<string, unknown>[] = pipelineTopics.map((t: any) => {
-            const hist = historyTopics.find((h: any) => h.pipelineTopicId === t.id);
-            return {
-                ...serializeTopic(t),
-                source: "pipeline",
-                startedAt: t.startedAt ?? t.createdAt,
-            };
+        const mapHistoryRow = (row: Record<string, unknown>): Record<string, unknown> => ({
+            id: row.id,
+            label: row.label,
+            summary: row.summary,
+            state: row.ended_at ? "ARCHIVED" : "ACTIVE",
+            keywords: fromJSONSafe(row.keywords as string),
+            participantIds: fromJSONSafe(row.participants as string),
+            messageIds: fromJSONSafe(row.message_ids as string),
+            sentiment: row.sentiment,
+            startedAt: row.started_at,
+            endedAt: row.ended_at,
+            source: "history",
         });
 
+        // 1) Pipeline in-memory topics
+        const pipelineTopics = sub ? sub.topicRegistry.getByChat(chatId) : [];
+        const pipelineIds = new Set<string>(pipelineTopics.map((t: any) => String(t.id)));
+        const pipelineSerialized: Record<string, unknown>[] = pipelineTopics.map((t: any) => ({
+            ...serializeTopic(t),
+            source: "pipeline",
+            startedAt: t.startedAt ?? t.createdAt,
+        }));
+
+        // 2) Historical topics from SQLite with SQL-pushed LIMIT/OFFSET pagination
+        const db = (deps.memory as any).db;
+        if (db) {
+            try {
+                const pipelineIdList = [...pipelineIds];
+                const excludeClause = pipelineIdList.length > 0
+                    ? ` AND (pipeline_topic_id IS NULL OR pipeline_topic_id NOT IN (${pipelineIdList.map(() => "?").join(", ")}))`
+                    : "";
+                const countRow = db.prepare(
+                    `SELECT COUNT(*) AS cnt FROM topics WHERE chat_id = ?${excludeClause}`
+                ).get(chatId, ...pipelineIdList) as { cnt?: number } | undefined;
+                const historyTotal = Number(countRow?.cnt ?? 0);
+                const total = pipelineSerialized.length + historyTotal;
+
+                if (offset >= total) {
+                    res.json({ topics: [], total, hasMore: false });
+                    return;
+                }
+
+                if (historyTotal === 0) {
+                    pipelineSerialized.sort((a, b) => parseTs(b.startedAt) - parseTs(a.startedAt));
+                    res.json({
+                        topics: pipelineSerialized.slice(offset, offset + limit),
+                        total,
+                        hasMore: offset + limit < total,
+                    });
+                    return;
+                }
+
+                const pCount = pipelineSerialized.length;
+                const sqlOffset = Math.max(0, offset - pCount);
+                const sqlLimit = (offset + limit) - sqlOffset;
+                const rows = db.prepare(
+                    `SELECT * FROM topics WHERE chat_id = ?${excludeClause} ORDER BY started_at DESC LIMIT ? OFFSET ?`
+                ).all(chatId, ...pipelineIdList, sqlLimit, sqlOffset) as Record<string, unknown>[];
+                const fetchedHistory = rows.map(mapHistoryRow);
+
+                let candidates: Record<string, unknown>[];
+                let localOffset: number;
+                if (sqlOffset === 0 || fetchedHistory.length === 0) {
+                    candidates = [...pipelineSerialized, ...fetchedHistory];
+                    localOffset = offset;
+                } else {
+                    const boundaryTs = parseTs(fetchedHistory[0].startedAt);
+                    const pipelineAtOrBelow = pipelineSerialized.filter((t) => parseTs(t.startedAt) <= boundaryTs);
+                    const skippedPipelineCount = pCount - pipelineAtOrBelow.length;
+                    candidates = [...pipelineAtOrBelow, ...fetchedHistory];
+                    localOffset = Math.max(0, offset - (sqlOffset + skippedPipelineCount));
+                }
+
+                candidates.sort((a, b) => parseTs(b.startedAt) - parseTs(a.startedAt));
+                const paginated = candidates.slice(localOffset, localOffset + limit);
+
+                res.json({
+                    topics: paginated,
+                    total,
+                    hasMore: offset + limit < total,
+                });
+                return;
+            } catch {
+                // Fall through to getTopicsSince fallback if SQL query fails
+            }
+        }
+
+        // Fallback when db is not directly accessible
+        let historyTopics: any[] = [];
+        const since = new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString();
+        try { historyTopics = deps.memory.getTopicsSince(chatId, since); } catch { }
+
+        const allTopics: Record<string, unknown>[] = [...pipelineSerialized];
         for (const h of historyTopics) {
-            if (h.pipelineTopicId && pipelineIds.has(h.pipelineTopicId)) continue;
+            if (h.pipelineTopicId && pipelineIds.has(String(h.pipelineTopicId))) continue;
             allTopics.push({
                 id: h.id,
                 label: h.label,
@@ -839,13 +947,7 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
             });
         }
 
-        // Sort by startedAt descending (most recent first)
-        allTopics.sort((a, b) => {
-            const ta = a.startedAt ? new Date(a.startedAt as string | number).getTime() : 0;
-            const tb = b.startedAt ? new Date(b.startedAt as string | number).getTime() : 0;
-            return tb - ta;
-        });
-
+        allTopics.sort((a, b) => parseTs(b.startedAt) - parseTs(a.startedAt));
         const total = allTopics.length;
         const paginated = allTopics.slice(offset, offset + limit);
 
@@ -1522,7 +1624,7 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 return;
             }
             res.setHeader("Content-Type", stickerContentType(filePath));
-            fs.createReadStream(filePath).pipe(res);
+            streamFileToResponse(filePath, res);
         } catch (err) {
             res.status(500).json({ error: String(err) });
         }
@@ -1608,7 +1710,7 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 : "image/webp";
             res.setHeader("Content-Type", contentType);
             res.setHeader("Cache-Control", "public, max-age=86400");
-            fs.createReadStream(entry.filePath).pipe(res);
+            streamFileToResponse(entry.filePath, res);
         } catch (err) {
             res.status(500).json({ error: String(err) });
         }
@@ -1781,12 +1883,8 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
         }
         const logs = bridge.llmLogBuffer.exportFullLogs(from, to);
 
-        // 构建 tar.gz 格式（使用 Node.js 内置 zlib）
-        import("node:zlib").then(async ({ createGzip }) => {
-            const { Readable } = await import("node:stream");
-
-            // 简易 tar 格式：每个文件一个 512 字节头 + 内容（512 对齐）
-            const chunks: Buffer[] = [];
+        // 流式构建 tar.gz（逐条生成 512 字节头 + 内容 + 对齐填充，避免在内存中 Buffer.concat 整包）
+        function* generateTarChunks(): Generator<Buffer> {
             for (const entry of logs) {
                 const content = JSON.stringify(entry, null, 2);
                 const buf = Buffer.from(content, "utf-8");
@@ -1809,25 +1907,31 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 for (let i = 0; i < 512; i++) chksum += header[i];
                 header.write(chksum.toString(8).padStart(6, "0") + "\0 ", 148, 8);
 
-                chunks.push(header);
-                chunks.push(buf);
+                yield header;
+                yield buf;
                 // Pad to 512 boundary
                 const padding = 512 - (buf.length % 512);
-                if (padding < 512) chunks.push(Buffer.alloc(padding));
+                if (padding < 512) yield Buffer.alloc(padding);
             }
             // End of archive (two 512-byte zero blocks)
-            chunks.push(Buffer.alloc(1024));
+            yield Buffer.alloc(1024);
+        }
 
-            const tarBuf = Buffer.concat(chunks);
+        res.setHeader("Content-Type", "application/gzip");
+        res.setHeader("Content-Disposition", `attachment; filename="llm-logs-${from.slice(0, 10)}_${to.slice(0, 10)}.tar.gz"`);
 
-            res.setHeader("Content-Type", "application/gzip");
-            res.setHeader("Content-Disposition", `attachment; filename="llm-logs-${from.slice(0, 10)}_${to.slice(0, 10)}.tar.gz"`);
-
-            const gzip = createGzip();
-            const source = Readable.from(tarBuf);
-            source.pipe(gzip).pipe(res);
-        }).catch(err => {
-            res.status(500).json({ error: String(err) });
+        const source = Readable.from(generateTarChunks());
+        const gzip = createGzip();
+        pipeline(source, gzip, res, (err) => {
+            if (!err) return;
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code === "ERR_STREAM_PREMATURE_CLOSE" || res.destroyed) return;
+            log.warn("llm-logs full export stream error", { error: String(err) });
+            if (!res.headersSent) {
+                res.status(500).json({ error: String(err) });
+            } else if (!res.writableEnded) {
+                res.destroy();
+            }
         });
     });
 
@@ -2284,9 +2388,12 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
     });
 
     router.post("/restart", (_req, res) => {
-        log.info("收到重启请求，进程将在 1 秒后退出");
-        res.json({ ok: true, message: "进程将在 1 秒后退出，请确保有进程管理器（pm2/systemd）自动重启" });
-        setTimeout(() => process.exit(0), 1000);
+        log.info("收到重启请求，进程将在 1 秒后发送 SIGTERM 优雅退出");
+        res.json({ ok: true, message: "进程将在 1 秒后优雅退出，请确保有进程管理器（pm2/systemd）自动重启" });
+        const timer = setTimeout(() => {
+            process.kill(process.pid, "SIGTERM");
+        }, 1000);
+        if (timer.unref) timer.unref();
     });
 
     // ─── MCP Server 管理 ───
@@ -2363,15 +2470,12 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
         if (!deps.harnessManager) {
             return res.json({ enabled: false });
         }
-        // getStatus() 已用 summarizeRun() 去掉 events；currentRun/runs 也必须去掉 events
-        // （列表视图不需要 events，避免每 2.5s 传输数万条事件对象）
-        const rawCurrent = deps.harnessManager.getCurrentRun();
-        const rawRuns = deps.harnessManager.getRecentRuns(20);
+        // 使用轻量摘要接口，避免深拷贝数万条历史事件后再丢弃
         res.json({
             enabled: true,
             ...deps.harnessManager.getStatus(),
-            currentRun: rawCurrent ? { ...rawCurrent, events: [] } : null,
-            runs: rawRuns.map((run) => ({ ...run, events: [] })),
+            currentRun: deps.harnessManager.getCurrentRunSummary(),
+            runs: deps.harnessManager.getRecentRunSummaries(20),
         });
     });
 
@@ -2404,31 +2508,44 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
         res.json({ ok: true, queueLength: deps.harnessManager.queueLength, sinceTs: sinceTs ?? null });
     });
 
-    router.get("/background-agent/runs/:runId/events", (req, res) => {
+    router.get("/background-agent/runs/:runId/events", async (req, res) => {
         if (!deps.harnessManager) {
             return res.status(404).json({ error: "HarnessManager not configured" });
         }
-        const run = deps.harnessManager.getRun(req.params.runId);
-        if (!run) {
+        const meta = deps.harnessManager.getRunMeta(req.params.runId);
+        if (!meta) {
             return res.status(404).json({ error: "run not found" });
         }
         const after = Number(qs(req.query.after));
-        if (!run.logPath || !fs.existsSync(run.logPath)) {
-            const events = Number.isFinite(after)
-                ? run.events.filter((event) => event.id > after)
-                : run.events;
-            return res.json({ runId: run.id, events, source: "memory" });
+        if (meta.logPath) {
+            try {
+                const raw = await fs.promises.readFile(meta.logPath, "utf-8");
+                const events: unknown[] = [];
+                for (const line of raw.split(/\r?\n/)) {
+                    if (!line.trim()) continue;
+                    try {
+                        const parsed = JSON.parse(line) as { id?: unknown };
+                        if (!Number.isFinite(after) || Number(parsed.id) > after) {
+                            events.push(parsed);
+                        }
+                    } catch {
+                        // 跳过尚未刷完的半行或损坏 JSONL 行，避免抛出 500
+                    }
+                }
+                return res.json({ runId: meta.id, events, source: "log", logPath: meta.logPath });
+            } catch (err) {
+                if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+                    return res.status(500).json({ error: String(err) });
+                }
+                // 文件不存在时回退内存事件
+            }
         }
-        try {
-            const events = fs.readFileSync(run.logPath, "utf-8")
-                .split(/\r?\n/)
-                .filter(Boolean)
-                .map((line) => JSON.parse(line))
-                .filter((event) => !Number.isFinite(after) || Number(event.id) > after);
-            res.json({ runId: run.id, events, source: "log", logPath: run.logPath });
-        } catch (err) {
-            res.status(500).json({ error: String(err) });
-        }
+        const run = deps.harnessManager.getRun(req.params.runId);
+        const memEvents = run?.events ?? [];
+        const events = Number.isFinite(after)
+            ? memEvents.filter((event) => event.id > after)
+            : memEvents;
+        return res.json({ runId: meta.id, events, source: "memory" });
     });
 
     return router;

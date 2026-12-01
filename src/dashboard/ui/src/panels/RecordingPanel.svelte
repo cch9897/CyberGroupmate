@@ -27,8 +27,11 @@
     showSidebar = false;
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     await refreshStatus(chatId);
-    // 开启轮询刷新 status
-    pollTimer = setInterval(() => refreshStatus(chatId), 5000);
+    // 开启轮询刷新 status（仅在当前 tab 激活且页面可见时拉取）
+    pollTimer = setInterval(() => {
+      if ($activeTab !== 'recording' || document.hidden) return;
+      refreshStatus(chatId);
+    }, 5000);
   }
 
   async function refreshStatus(chatId) {

@@ -215,15 +215,62 @@ export function getActiveLLMCalls(): string[] {
     return [..._activeControllers.keys()];
 }
 
-function summarizeMessages(messages: ChatMessage[]): LLMCallEvent["messageSummaries"] {
+function sanitizeImageUrlForSummary(url: string): string {
+    const match = url.match(/^data:([^;,]+);base64,(.+)$/s);
+    if (!match) return url;
+    const kb = Math.max(1, Math.round(match[2].length / 1024));
+    return `data:${match[1]};base64,<omitted ${kb} KB>`;
+}
+
+function stripInlineBase64DataUris(content: string): string {
+    if (!content.includes("data:image/")) return content;
+    return content.replace(
+        /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]{64,})/g,
+        (_full, mime: string, payload: string) => {
+            const kb = Math.max(1, Math.round(payload.length / 1024));
+            return `data:${mime};base64,<omitted ${kb} KB>`;
+        },
+    );
+}
+
+export function summarizeMessages(messages: ChatMessage[]): LLMCallEvent["messageSummaries"] {
     return messages.map(m => {
-        const imageUrls = (m.imageParts ?? []).map(img => img.url);
+        const imageUrls = (m.imageParts ?? []).map(img => sanitizeImageUrlForSummary(img.url));
         return {
             role: m.role,
-            contentPreview: m.content,
+            contentPreview: typeof m.content === "string" ? stripInlineBase64DataUris(m.content) : m.content,
             imageCount: m.imageParts?.length ?? 0,
             imageUrls: imageUrls.length > 0 ? imageUrls : undefined,
         };
+    });
+}
+
+function sleepAbortable(ms: number, signals: Array<AbortSignal | undefined>): Promise<void> {
+    if (ms <= 0) return Promise.resolve();
+    const activeSignals = signals.filter((s): s is AbortSignal => Boolean(s));
+    if (activeSignals.some((s) => s.aborted)) {
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        let settled = false;
+        const cleanup = () => {
+            clearTimeout(timer);
+            for (const s of activeSignals) {
+                s.removeEventListener("abort", onAbort);
+            }
+        };
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+        };
+        const onAbort = () => finish();
+        const timer = setTimeout(finish, ms);
+        timer.unref?.();
+        for (const s of activeSignals) {
+            s.addEventListener("abort", onAbort, { once: true });
+        }
     });
 }
 
@@ -594,7 +641,16 @@ async function _callLLMSingleKeyInner(
 
             // ── token 校准采样：用真实 promptTokens 对比本地估算，更新该模型的校准系数 ──
             // 只在成功响应后采样；小请求（模板/开销噪音占比高）由模块内部过滤。
-            recordTokenCalibrationFromUsage(model, result.usage?.promptTokens, messages);
+            // Anthropic 的 input_tokens 仅统计 cache breakpoint 之后的未命中 token，
+            // 总输入 token 需加上 cache_read_input_tokens 与 cache_creation_input_tokens。
+            const calibrationPromptTokens = config.provider === "anthropic" && result.usage && (
+                result.usage.promptTokens != null
+                || result.usage.cachedTokens != null
+                || result.usage.cacheCreationTokens != null
+            )
+                ? (result.usage.promptTokens ?? 0) + (result.usage.cachedTokens ?? 0) + (result.usage.cacheCreationTokens ?? 0)
+                : result.usage?.promptTokens;
+            recordTokenCalibrationFromUsage(model, calibrationPromptTokens, messages);
 
             return result;
         } catch (err: unknown) {
@@ -701,7 +757,35 @@ async function _callLLMSingleKeyInner(
                 }
 
                 if (delay > 0) {
-                    await new Promise((r) => setTimeout(r, delay));
+                    await sleepAbortable(delay, [options?.abortSignal, currentController.signal]);
+                    if (options?.abortSignal?.aborted) {
+                        const abortReasonAfterSleep = options.abortSignal.reason;
+                        const isPendingAfterSleep = (
+                            abortReasonAfterSleep === LLM_PENDING_MESSAGE_ABORT
+                            || (abortReasonAfterSleep instanceof DOMException && abortReasonAfterSleep.message === LLM_PENDING_MESSAGE_ABORT)
+                        );
+                        if (llmEvents.listenerCount("llm:response") > 0) {
+                            llmEvents.emit("llm:response", {
+                                callId,
+                                caller,
+                                contentPreview: "",
+                                contentLength: 0,
+                                durationMs: Date.now() - startTime,
+                                error: isPendingAfterSleep ? "interrupted_by_pending_message" : "aborted",
+                                timestamp: new Date().toISOString(),
+                            } satisfies LLMResponseEvent);
+                        }
+                        if (isPendingAfterSleep) {
+                            throw new Error(LLM_PENDING_MESSAGE_ABORT);
+                        }
+                        throw abortReasonAfterSleep instanceof Error
+                            ? abortReasonAfterSleep
+                            : new DOMException("The operation was aborted", "AbortError");
+                    }
+                    if (currentController.signal.aborted) {
+                        currentController = new AbortController();
+                        _activeControllers.set(callId, currentController);
+                    }
                 }
                 continue;
             }

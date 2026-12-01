@@ -21,6 +21,8 @@ import { fileURLToPath } from "node:url";
 const log = createLogger("discord-adapter");
 
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 15_000;
+const DISCORD_DOWNLOAD_MEDIA_TIMEOUT_MS = 20_000;
+const DISCORD_DOWNLOAD_MEDIA_MAX_BYTES = 25 * 1024 * 1024;
 const MEDIA_SEND_TIMEOUT_MS = 25_000;
 const DISCORD_API_BASE = "https://discord.com/api/v10";
 const DISCORD_RECONNECT_BASE_MS = 1000;
@@ -730,12 +732,52 @@ export class DiscordAdapter implements PlatformAdapter {
     }
 
     async downloadMedia(_rawMessage: unknown, mediaRef: string): Promise<Buffer> {
-        // Discord media is accessible via CDN URL — simple HTTP fetch
-        const response = await fetch(mediaRef);
+        // Discord media is accessible via CDN URL — bounded HTTP fetch with timeout & byte cap
+        const response = await fetch(mediaRef, {
+            signal: AbortSignal.timeout(DISCORD_DOWNLOAD_MEDIA_TIMEOUT_MS),
+        });
         if (!response.ok) {
             throw new Error(`downloadMedia: HTTP ${response.status} for ${mediaRef}`);
         }
+        const contentLengthHeader = response.headers?.get?.("content-length");
+        if (contentLengthHeader) {
+            const declaredBytes = Number(contentLengthHeader);
+            if (Number.isFinite(declaredBytes) && declaredBytes > DISCORD_DOWNLOAD_MEDIA_MAX_BYTES) {
+                await response.body?.cancel?.().catch(() => {});
+                throw new Error(
+                    `downloadMedia: payload too large (${declaredBytes} bytes > ${DISCORD_DOWNLOAD_MEDIA_MAX_BYTES} bytes) for ${mediaRef}`,
+                );
+            }
+        }
+        if (response.body && typeof response.body.getReader === "function") {
+            const reader = response.body.getReader();
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (!value) continue;
+                    totalBytes += value.byteLength;
+                    if (totalBytes > DISCORD_DOWNLOAD_MEDIA_MAX_BYTES) {
+                        await reader.cancel().catch(() => {});
+                        throw new Error(
+                            `downloadMedia: payload exceeded ${DISCORD_DOWNLOAD_MEDIA_MAX_BYTES} bytes limit for ${mediaRef}`,
+                        );
+                    }
+                    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+                }
+            } finally {
+                reader.releaseLock();
+            }
+            return Buffer.concat(chunks, totalBytes);
+        }
         const arrayBuffer = await response.arrayBuffer();
+        if (arrayBuffer.byteLength > DISCORD_DOWNLOAD_MEDIA_MAX_BYTES) {
+            throw new Error(
+                `downloadMedia: payload exceeded ${DISCORD_DOWNLOAD_MEDIA_MAX_BYTES} bytes limit for ${mediaRef}`,
+            );
+        }
         return Buffer.from(arrayBuffer);
     }
 

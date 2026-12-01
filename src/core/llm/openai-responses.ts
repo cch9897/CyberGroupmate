@@ -113,6 +113,7 @@ export async function callOpenAIResponses(
     } else if (requestMode === "stream") {
         response = await collectResponseFromStream(
             await client.responses.create({ ...requestBody, stream: true }, { signal }),
+            signal,
         );
     } else {
         response = await client.responses.create(requestBody, { signal }) as ResponsesResult;
@@ -450,7 +451,10 @@ function toReasoningEffort(value?: string): ReasoningEffortExtended | undefined 
     return undefined;
 }
 
-export async function collectResponseFromStream(stream: AsyncIterable<ResponseStreamEvent>): Promise<ResponsesResult> {
+export async function collectResponseFromStream(
+    stream: AsyncIterable<ResponseStreamEvent>,
+    signal?: AbortSignal,
+): Promise<ResponsesResult> {
     const asyncIterator = stream[Symbol.asyncIterator];
     if (!asyncIterator) {
         throw new Error("OpenAI Responses stream mode did not return an async iterable");
@@ -462,6 +466,19 @@ export async function collectResponseFromStream(stream: AsyncIterable<ResponseSt
     let completed = false;
     try {
         for await (const event of stream) {
+            signal?.throwIfAborted();
+            if (event.type === "error" || event.type === "response.failed") {
+                const rawEvent = event as unknown as {
+                    message?: string;
+                    error?: { message?: string };
+                    response?: { error?: { message?: string } };
+                };
+                const detail = rawEvent.error?.message
+                    ?? rawEvent.response?.error?.message
+                    ?? rawEvent.message
+                    ?? `${event.type} from OpenAI Responses stream`;
+                throw new Error(detail);
+            }
             if (event.type === "response.output_text.delta") {
                 outputText += event.delta;
             }
@@ -486,6 +503,11 @@ export async function collectResponseFromStream(stream: AsyncIterable<ResponseSt
             return { output_text: outputText, usage, output };
         }
         throw err;
+    }
+
+    signal?.throwIfAborted();
+    if (!completed) {
+        throw new Error("OpenAI Responses stream ended before response.completed");
     }
 
     return { output_text: outputText, usage, output };

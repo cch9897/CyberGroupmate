@@ -13,7 +13,7 @@
  * 参考设计：subagent.md §9, subtask.md S6
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, unlinkSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type {
     MainAgentGlobalState,
@@ -47,6 +47,8 @@ const DEFAULT_CONFIG: GlobalStateConfig = {
 
 const MAX_SESSION_DIGESTS = 30;
 const MAX_DISPATCHED_SUBAGENT_TASKS = 500;
+const MAX_TRIGGERED_SCHEDULER_EVENTS = 100;
+const TRIGGERED_SCHEDULER_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export interface SessionDigestAdapter {
     append(content: string, options?: Partial<Omit<SessionDigestEntry, "content" | "createdAt">> & { createdAt?: string }): SessionDigestEntry;
@@ -124,6 +126,7 @@ export class GlobalState {
             triggered: false,
         };
         this.state.schedulerEvents.push(event);
+        this.pruneTriggeredSchedulerEvents();
         this.markDirty();
         log.debug("addReminder", { id: event.id, chatId, triggerAt });
         return event;
@@ -198,6 +201,7 @@ export class GlobalState {
     // ─── Meta-CodeAct 状态 ───
 
     memoSet(key: string, value: unknown, ttlMinutes?: number): void {
+        this.cleanExpiredMemos();
         const createdAt = new Date().toISOString();
         const expiresAt = typeof ttlMinutes === "number" && ttlMinutes > 0
             ? new Date(Date.now() + ttlMinutes * 60_000).toISOString()
@@ -459,8 +463,47 @@ export class GlobalState {
         const event = this.state.schedulerEvents.find(e => e.id === id && e.type === "reminder");
         if (!event) return false;
         event.triggered = true;
+        event.lastTriggeredAt = new Date().toISOString();
+        this.pruneTriggeredSchedulerEvents();
         this.markDirty();
         return true;
+    }
+
+    /** 清理超过 24 小时或超出上限的已触发一次性提醒，避免 schedulerEvents 无限增长 */
+    pruneTriggeredSchedulerEvents(nowMs: number = Date.now()): number {
+        const cutoffIso = new Date(nowMs - TRIGGERED_SCHEDULER_RETENTION_MS).toISOString();
+        const active: SchedulerEvent[] = [];
+        const recentTriggered: Array<{ event: SchedulerEvent; ts: string }> = [];
+        let removed = 0;
+
+        for (const event of this.state.schedulerEvents) {
+            if (event.type === "reminder" && event.triggered) {
+                const ts = event.lastTriggeredAt ?? event.triggerAt ?? event.createdAt ?? "";
+                if (ts && ts < cutoffIso) {
+                    removed++;
+                    continue;
+                }
+                recentTriggered.push({ event, ts });
+            } else {
+                active.push(event);
+            }
+        }
+
+        if (recentTriggered.length > MAX_TRIGGERED_SCHEDULER_EVENTS) {
+            recentTriggered.sort((a, b) => a.ts.localeCompare(b.ts));
+            const overflow = recentTriggered.length - MAX_TRIGGERED_SCHEDULER_EVENTS;
+            recentTriggered.splice(0, overflow);
+            removed += overflow;
+        }
+
+        if (removed > 0) {
+            this.state.schedulerEvents = [
+                ...active,
+                ...recentTriggered.map((item) => item.event),
+            ];
+            this.markDirty();
+        }
+        return removed;
     }
 
     /** 更新 cron 的 lastTriggeredAt */
@@ -474,16 +517,28 @@ export class GlobalState {
 
     // ─── 持久化 ───
 
-    /** 立即保存 */
+    /** 仅在有未持久化改动时保存（避免空闲 tick 每 5s 写磁盘） */
+    saveIfDirty(): boolean {
+        if (!this.dirty) return false;
+        this.save();
+        return true;
+    }
+
+    /** 立即保存（原子写入：先写 .tmp 再 rename） */
     save(): void {
+        const tmpPath = `${this.config.filePath}.tmp.${process.pid}`;
         try {
             const dir = dirname(this.config.filePath);
             if (!existsSync(dir)) {
                 mkdirSync(dir, { recursive: true });
             }
-            writeFileSync(this.config.filePath, JSON.stringify(this.state, null, 2), "utf-8");
+            writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), "utf-8");
+            renameSync(tmpPath, this.config.filePath);
             this.dirty = false;
         } catch (err) {
+            try {
+                if (existsSync(tmpPath)) unlinkSync(tmpPath);
+            } catch { /* ignore cleanup error */ }
             log.error("save: 失败", { error: String(err) });
         }
     }

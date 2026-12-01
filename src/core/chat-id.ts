@@ -77,10 +77,10 @@ export function composeChatId(platform: PlatformName, ...parts: string[]): strin
  *   → { platform: "onebot", rawId: "private:111111111" }  (私聊, 无 groupId)
  *
  * ─── OneBot 复合 ID 迁移说明（自 4e5d15f） ───
- * OneBot 平台的所有标识符（chatId 与 userId）均使用上述三段式复合 ID：
+ * OneBot 平台标识符格式如下：
  *   - 群聊 chatId：onebot:group:<groupId>
  *   - 私聊 chatId：onebot:private:<userId>
- *   - 用户标识符：onebot:private:<userId>（入站 normalizeIncomingMessage 返回的 userId）
+ *   - 用户标识符：onebot:<userId>（入站 normalizeIncomingMessage 返回的 userId）
  *
  * 此变更属 breaking：4e5d15f 之前入站 userId 为裸 QQ 号，之后改为复合 ID。
  * 下游 person profile / memory / dedup / reflection 均已兼容复合形态。

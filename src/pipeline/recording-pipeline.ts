@@ -103,6 +103,7 @@ export class RecordingPipeline extends EventEmitter {
     private buffer: Message[] = [];
     private isEagerMode = false;
     private silenceTimer: ReturnType<typeof setTimeout> | null = null;
+    private drainTimer: ReturnType<typeof setTimeout> | null = null;
     private isFlushing = false;
     private disposed = false;
 
@@ -201,23 +202,23 @@ export class RecordingPipeline extends EventEmitter {
         }
         const silence = this.isEagerMode ? this.eagerSilence : this.normalSilence;
         this.silenceTimer = setTimeout(() => {
+            this.silenceTimer = null;
             this.triggerFlush();
         }, silence);
+        this.silenceTimer.unref?.();
     }
 
     /**
      * 触发 flush
      */
     private triggerFlush(): void {
-        if (this.isFlushing || this.buffer.length === 0) return;
+        if (this.disposed || this.isFlushing || this.buffer.length === 0) return;
         // 静默触发时检查最低消息数（条数阈值触发的已在 onMessage 中保证）
         if (this.buffer.length < this.minFlushSize) {
-            log.debug("静默触发跳过：buffer 消息数不足", {
+            log.debug("静默触发跳过：buffer 消息数不足，等待下次消息", {
                 bufferSize: this.buffer.length,
                 minFlushSize: this.minFlushSize,
             });
-            // 重置计时器，等待更多消息
-            this.resetSilenceTimer();
             return;
         }
         // 使用 void 忽略 Promise 返回值
@@ -228,7 +229,16 @@ export class RecordingPipeline extends EventEmitter {
      * 核心 flush 流程（4 步）
      */
     async flush(options?: { clusterOnly?: boolean }): Promise<void> {
-        if (this.isFlushing || this.buffer.length === 0) return;
+        if (this.disposed || this.isFlushing || this.buffer.length === 0) return;
+
+        if (this.silenceTimer) {
+            clearTimeout(this.silenceTimer);
+            this.silenceTimer = null;
+        }
+        if (this.drainTimer) {
+            clearTimeout(this.drainTimer);
+            this.drainTimer = null;
+        }
 
         this.isFlushing = true;
         // 批次上限：单次最多处理 maxFlushBatch 条，其余留在 buffer 下轮排空。
@@ -278,84 +288,90 @@ export class RecordingPipeline extends EventEmitter {
 
                 // ─── Step 4: Memory V2 写入 ───
                 if (this.memory) {
-                    // 写入话题节点
-                    for (const topic of updatedTopics) {
-                        // 用 clusterIdMap 将真实 ID 映射回 clustering 临时 ID，解决 NEW_x → topic_xxx 的不匹配
-                        const clusterTopicId = clusterIdMap.get(topic.id) ?? topic.id;
-                        const triage = triageResult.topics.find(t => t.topicId === clusterTopicId);
-                        this.memory.upsertTopic(topic.id, {
-                            chatId: String(chatId),
-                            label: topic.label,
-                            // 仅在有 triage 结果时写入 summary，避免后续 flush 覆写已有数据
-                            ...(triage?.summary ? { summary: triage.summary } : {}),
-                            keywords: topic.keywords,
-                            participants: [...topic.participantIds].map(id => ensureCompositeId(getPlatform(chatId), String(id))),
-                            messageRange: {
-                                messageIds: topic.messageIds,
-                                count: topic.messageCount,
-                            },
-                            startedAt: new Date(topic.createdAt).toISOString(),
-                        });
-                    }
-
-                    for (const topic of updatedTopics) {
-                        const association = this.computeTopicAssociations(topic, chatId);
-                        topic.associatedMemories = association.associatedMemories;
-                        topic.callbackPotential = association.callbackPotential;
-                        this.memory.upsertTopic(topic.id, {
-                            associatedMemories: association.associatedMemories,
-                            callbackPotential: association.callbackPotential,
-                        });
-                    }
-
-                    // 批量写入原始消息到 message_log
-                    this.memory.storeMessageBatch(chatMessages.map(m => ({
-                        messageId: m.id,
-                        chatId: String(m.chatId),
-                        userId: ensureCompositeId(getPlatform(chatId), String(m.senderId)),
-                        displayName: m.senderName,
-                        text: m.text,
-                        mentions: m.mentions,
-                        replyToMessageId: m.replyToMessageId,
-                        timestamp: new Date(m.timestamp).toISOString(),
-                        mediaType: m.mediaType,
-                        mediaInfo: m.mediaInfo,
-                    })));
-
-                    // 更新参与者身份信息 + 群内画像统计
+                    const mem = this.memory;
+                    const triageByTopicId = new Map(triageResult.topics.map(t => [t.topicId, t]));
+                    const platform = getPlatform(chatId);
                     const seenUsers = new Set<string>();
                     const userStats = new Map<string, { count: number; hours: number[]; lastTs: string }>();
 
-                    for (const m of chatMessages) {
-                        if (!seenUsers.has(m.senderId)) {
-                            seenUsers.add(m.senderId);
-                            this.memory.upsertPersonIdentity(ensureCompositeId(getPlatform(chatId), String(m.senderId)), {
-                                displayName: m.senderName,
-                                ...(m.senderUsername ? { username: m.senderUsername } : {}),
-                                lastSeenAt: new Date(m.timestamp).toISOString(),
+                    const runStep4Writes = () => {
+                        // 写入话题节点（合并 associatedMemories/callbackPotential 为单次 upsertTopic）
+                        for (const topic of updatedTopics) {
+                            // 用 clusterIdMap 将真实 ID 映射回 clustering 临时 ID，解决 NEW_x → topic_xxx 的不匹配
+                            const clusterTopicId = clusterIdMap.get(topic.id) ?? topic.id;
+                            const triage = triageByTopicId.get(clusterTopicId);
+                            const association = this.computeTopicAssociations(topic, chatId);
+                            topic.associatedMemories = association.associatedMemories;
+                            topic.callbackPotential = association.callbackPotential;
+                            mem.upsertTopic(topic.id, {
+                                chatId: String(chatId),
+                                label: topic.label,
+                                // 仅在有 triage 结果时写入 summary，避免后续 flush 覆写已有数据
+                                ...(triage?.summary ? { summary: triage.summary } : {}),
+                                keywords: topic.keywords,
+                                participants: [...topic.participantIds].map(id => ensureCompositeId(platform, String(id))),
+                                messageRange: {
+                                    messageIds: topic.messageIds,
+                                    count: topic.messageCount,
+                                },
+                                startedAt: new Date(topic.createdAt).toISOString(),
+                                associatedMemories: association.associatedMemories,
+                                callbackPotential: association.callbackPotential,
                             });
                         }
 
-                        // 累计每用户的消息统计
-                        let s = userStats.get(m.senderId);
-                        if (!s) {
-                            s = { count: 0, hours: new Array(24).fill(0), lastTs: "" };
-                            userStats.set(m.senderId, s);
-                        }
-                        s.count++;
-                        const hour = new Date(m.timestamp).getHours();
-                        s.hours[hour]++;
-                        const ts = new Date(m.timestamp).toISOString();
-                        if (ts > s.lastTs) s.lastTs = ts;
-                    }
+                        // 批量写入原始消息到 message_log
+                        mem.storeMessageBatch(chatMessages.map(m => ({
+                            messageId: m.id,
+                            chatId: String(m.chatId),
+                            userId: ensureCompositeId(platform, String(m.senderId)),
+                            displayName: m.senderName,
+                            text: m.text,
+                            mentions: m.mentions,
+                            replyToMessageId: m.replyToMessageId,
+                            timestamp: new Date(m.timestamp).toISOString(),
+                            mediaType: m.mediaType,
+                            mediaInfo: m.mediaInfo,
+                        })));
 
-                    // 批量更新群内画像统计（messageCount/activeHours/lastSeenAt）
-                    for (const [uid, s] of userStats) {
-                        this.memory.incrementProfileStats(ensureCompositeId(getPlatform(chatId), String(uid)), String(chatId), {
-                            messageCountDelta: s.count,
-                            activeHoursDelta: s.hours,
-                            lastSeenAt: s.lastTs,
-                        });
+                        // 更新参与者身份信息 + 群内画像统计
+                        for (const m of chatMessages) {
+                            const ts = new Date(m.timestamp).toISOString();
+                            if (!seenUsers.has(m.senderId)) {
+                                seenUsers.add(m.senderId);
+                                mem.upsertPersonIdentity(ensureCompositeId(platform, String(m.senderId)), {
+                                    displayName: m.senderName,
+                                    ...(m.senderUsername ? { username: m.senderUsername } : {}),
+                                    lastSeenAt: ts,
+                                });
+                            }
+
+                            // 累计每用户的消息统计
+                            let s = userStats.get(m.senderId);
+                            if (!s) {
+                                s = { count: 0, hours: new Array(24).fill(0), lastTs: "" };
+                                userStats.set(m.senderId, s);
+                            }
+                            s.count++;
+                            const hour = new Date(m.timestamp).getHours();
+                            s.hours[hour]++;
+                            if (ts > s.lastTs) s.lastTs = ts;
+                        }
+
+                        // 批量更新群内画像统计（messageCount/activeHours/lastSeenAt）
+                        for (const [uid, s] of userStats) {
+                            mem.incrementProfileStats(ensureCompositeId(platform, String(uid)), String(chatId), {
+                                messageCountDelta: s.count,
+                                activeHoursDelta: s.hours,
+                                lastSeenAt: s.lastTs,
+                            });
+                        }
+                    };
+
+                    if (typeof mem.runInTransaction === "function") {
+                        mem.runInTransaction(runStep4Writes);
+                    } else {
+                        runStep4Writes();
                     }
 
                     if (!clusterOnly) {
@@ -365,17 +381,13 @@ export class RecordingPipeline extends EventEmitter {
                     // M4.5: 生成 topic embedding（异步：话题已落盘，向量后台补齐，不阻塞 pipeline flush）
                     if (this.embeddingConfig) {
                         const embCfg = this.embeddingConfig;
-                        const mem = this.memory; // 捕获到局部：异步闭包内丢失 this.memory 的窄化
                         const summaries = updatedTopics
-                            .filter(t => {
+                            .flatMap(t => {
                                 const cid = clusterIdMap.get(t.id) ?? t.id;
-                                const triage = triageResult.topics.find(tr => tr.topicId === cid);
-                                return triage?.summary;
-                            })
-                            .map(t => {
-                                const cid = clusterIdMap.get(t.id) ?? t.id;
-                                const triage = triageResult.topics.find(tr => tr.topicId === cid);
-                                return { id: t.id, text: `${t.label} ${triage?.summary ?? ""}` };
+                                const triage = triageByTopicId.get(cid);
+                                return triage?.summary
+                                    ? [{ id: t.id, text: `${t.label} ${triage.summary}` }]
+                                    : [];
                             });
 
                         if (summaries.length > 0) {
@@ -427,8 +439,12 @@ export class RecordingPipeline extends EventEmitter {
             // 本轮批次上限有溢出（或回退的消息）→ 短延迟后继续排空，别干等下一条消息/静默定时器。
             // unref：这条排空定时器不该独自把进程吊住（长活进程无所谓，测试/退出时要能干净结束）。
             if (this.shouldRearmDrain(hadError)) {
-                const drainTimer = setTimeout(() => { void this.flush(); }, DRAIN_REARM_DELAY_MS);
-                drainTimer.unref?.();
+                if (this.drainTimer) clearTimeout(this.drainTimer);
+                this.drainTimer = setTimeout(() => {
+                    this.drainTimer = null;
+                    void this.flush();
+                }, DRAIN_REARM_DELAY_MS);
+                this.drainTimer.unref?.();
             }
         }
     }
@@ -605,9 +621,10 @@ export class RecordingPipeline extends EventEmitter {
         messageContext?: RecordingMessageContext,
     ): Promise<TopicSummaryTriageResult> {
         // 按话题分组本批次消息
+        const messagesById = new Map(messages.map(m => [m.id, m]));
         const topicGroups = new Map<string, Message[]>();
         for (const assignment of clustering.assignments) {
-            const msg = messages.find(m => m.id === assignment.messageId);
+            const msg = messagesById.get(assignment.messageId);
             if (!msg) continue;
             const group = topicGroups.get(assignment.topicId) ?? [];
             group.push(msg);
@@ -659,7 +676,12 @@ export class RecordingPipeline extends EventEmitter {
                 .replace(/```json\s*/g, "")
                 .replace(/```\s*/g, "")
                 .trim();
-            result = JSON.parse(jsonStr) as TopicSummaryTriageResult;
+            const parsed = JSON.parse(jsonStr) as Partial<TopicSummaryTriageResult> | null;
+            if (!parsed || !Array.isArray(parsed.topics)) {
+                log.warn("话题摘要 Triage LLM 输出缺少 topics 数组", { raw: response.content.slice(0, 200) });
+                return { topics: [] };
+            }
+            result = { topics: parsed.topics };
         } catch {
             log.warn("话题摘要 Triage LLM 输出解析失败", { raw: response.content.slice(0, 200) });
             return { topics: [] };
@@ -700,11 +722,15 @@ export class RecordingPipeline extends EventEmitter {
                     .replace(/```json\s*/g, "")
                     .replace(/```\s*/g, "")
                     .trim();
-                const retryResult = JSON.parse(retryJson) as TopicSummaryTriageResult;
-                result.topics.push(...retryResult.topics);
+                const retryParsed = JSON.parse(retryJson) as Partial<TopicSummaryTriageResult> | null;
+                const retryTopics = Array.isArray(retryParsed?.topics) ? retryParsed.topics : [];
+                if (!Array.isArray(retryParsed?.topics)) {
+                    log.warn("Step 2 补全重试输出缺少 topics 数组", { raw: retryResponse.content.slice(0, 200) });
+                }
+                result.topics.push(...retryTopics);
 
                 const stillMissing = missingIds.filter(
-                    id => !retryResult.topics.some(t => t.topicId === id)
+                    id => !retryTopics.some(t => t.topicId === id)
                 );
                 if (stillMissing.length > 0) {
                     log.error("Step 2 重试后仍有话题缺失", { stillMissing });
@@ -1031,12 +1057,40 @@ export class RecordingPipeline extends EventEmitter {
             excludeTopicIds: [topic.id],
         }).filter((candidate) => candidate.startedAt < new Date(topic.createdAt).toISOString());
 
+        let platform: ReturnType<typeof getPlatform> | null = null;
+        try {
+            platform = getPlatform(chatId);
+        } catch {
+            platform = null;
+        }
+        const normalizeParticipant = (id: string): string => {
+            const raw = getRawId(String(id));
+            if (!platform) return raw;
+            try {
+                return ensureCompositeId(platform, raw);
+            } catch {
+                return raw;
+            }
+        };
+        const normalizedParticipants = new Set<string>();
+        for (const pid of topic.participantIds) {
+            const s = String(pid);
+            normalizedParticipants.add(s);
+            normalizedParticipants.add(getRawId(s));
+            normalizedParticipants.add(normalizeParticipant(s));
+        }
+
         let score = 0;
         const anecdoteCount = facts.filter((fact) => fact.category === "anecdote").length;
         score += anecdoteCount * 15;
         score += (facts.length - anecdoteCount) * 5;
         for (const candidate of topics) {
-            const overlap = candidate.participants.filter((participant) => topic.participantIds.has(participant)).length;
+            const overlap = candidate.participants.filter((participant) => {
+                const p = String(participant);
+                return normalizedParticipants.has(p)
+                    || normalizedParticipants.has(getRawId(p))
+                    || normalizedParticipants.has(normalizeParticipant(p));
+            }).length;
             score += overlap * 10;
         }
         score += topics.length * 5;
@@ -1093,10 +1147,16 @@ export class RecordingPipeline extends EventEmitter {
         const clusterIdMap = new Map<string, string>();
 
         // 按话题分组消息
+        const messagesById = new Map(messages.map(m => [m.id, m]));
+        const triageByTopicId = new Map(triageResult.topics.map(t => [t.topicId, t]));
+        const firstAssignmentByTopicId = new Map<string, TopicClusteringResult["assignments"][number]>();
         const topicMsgMap = new Map<string, Message[]>();
         const topicMessagesById = new Map<string, Message[]>();
         for (const assignment of clustering.assignments) {
-            const msg = messages.find(m => m.id === assignment.messageId);
+            if (!firstAssignmentByTopicId.has(assignment.topicId)) {
+                firstAssignmentByTopicId.set(assignment.topicId, assignment);
+            }
+            const msg = messagesById.get(assignment.messageId);
             if (!msg) continue;
             const group = topicMsgMap.get(assignment.topicId) ?? [];
             group.push(msg);
@@ -1112,7 +1172,7 @@ export class RecordingPipeline extends EventEmitter {
 
             if (!topic) {
                 // 当 ID 不存在于 registry 时，无论它是不是 "NEW_" 开头，都视为新话题（容错 LLM 乱编 ID）
-                const assignment = clustering.assignments.find(a => a.topicId === topicId);
+                const assignment = firstAssignmentByTopicId.get(topicId);
                 const label = assignment?.topicLabel ?? topicId;
                 const keywords = assignment?.keywords ?? [];
 
@@ -1134,7 +1194,7 @@ export class RecordingPipeline extends EventEmitter {
 
             if (!topic) continue;
 
-            const triage = triageResult.topics.find(t => t.topicId === topicId);
+            const triage = triageByTopicId.get(topicId);
             log.info("updateRegistry: 话题处理", {
                 topicId: topic.id,
                 clusterTopicId: topicId,
@@ -1257,6 +1317,10 @@ export class RecordingPipeline extends EventEmitter {
         if (this.silenceTimer) {
             clearTimeout(this.silenceTimer);
             this.silenceTimer = null;
+        }
+        if (this.drainTimer) {
+            clearTimeout(this.drainTimer);
+            this.drainTimer = null;
         }
     }
 }

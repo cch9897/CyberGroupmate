@@ -105,6 +105,15 @@ export class DashboardServer {
     }
 
     stop(): void {
+        this.bridge.dispose();
+        for (const client of this.wss.clients) {
+            try {
+                if (client.readyState === WebSocket.OPEN) {
+                    client.close(1001, "Server shutting down");
+                }
+                client.terminate();
+            } catch { /* ignore */ }
+        }
         this.wss.close();
         this.server.close();
     }

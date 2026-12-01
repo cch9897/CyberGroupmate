@@ -183,16 +183,18 @@ export const ONEBOT_NAPCAT_EXCLUDED_ACTIONS = new Set<string>([
     "delete_friend",
 ]);
 
-const ALLOWED_ACTIONS = new Set<string>(
-    Object.values(ONEBOT_NAPCAT_GUIDE_ACTIONS).flat(),
-);
+const ALLOWED_ACTIONS = new Set<string>([
+    ...Object.values(ONEBOT_NAPCAT_GUIDE_ACTIONS).flat(),
+    ...ONEBOT_NAPCAT_WRITE_ACTIONS,
+]);
 
 export function normalizeOneBotNapCatAction(action: string): string {
     return action.trim().replace(/^\/+/, "");
 }
 
 export function isAllowedOneBotNapCatAction(action: string): boolean {
-    return ALLOWED_ACTIONS.has(normalizeOneBotNapCatAction(action));
+    const normalized = normalizeOneBotNapCatAction(action);
+    return ALLOWED_ACTIONS.has(normalized) || ALLOWED_ACTIONS.has(normalized.replace(/_async$/, ""));
 }
 
 export function isBlockedOneBotNapCatAction(action: string): boolean {
@@ -240,6 +242,58 @@ export function getOneBotNapCatWriteTarget(action: string, params: unknown): str
         ) {
             return compositeChatId("private", rec.user_id);
         }
+    }
+    return undefined;
+}
+
+export interface OneBotNapCatReadPolicy {
+    globalDiscovery?: boolean;
+    targetChatId?: string;
+    requireBoundChat?: boolean;
+}
+
+const ONEBOT_GROUP_SCOPED_READ_ACTIONS = new Set<string>([
+    "get_group_info",
+    "get_group_detail_info",
+    "get_group_member_info",
+    "get_group_member_list",
+    "get_group_honor_info",
+    "get_group_at_all_remain",
+    "get_group_shut_list",
+    "_get_group_notice",
+    "get_essence_msg_list",
+    "get_group_root_files",
+    "get_group_files_by_folder",
+    "get_group_file_system_info",
+    "get_group_file_url",
+]);
+
+export function getOneBotNapCatReadPolicy(action: string, params: unknown): OneBotNapCatReadPolicy | undefined {
+    const normalized = normalizeOneBotNapCatAction(action);
+    if (!normalized || isOneBotNapCatWriteAction(normalized)) return undefined;
+
+    if (normalized === "get_recent_contact") {
+        return { globalDiscovery: true };
+    }
+
+    const rec = params && typeof params === "object" ? params as Record<string, unknown> : {};
+    if (normalized === "get_group_msg_history") {
+        return {
+            targetChatId: compositeChatId("group", rec.group_id),
+            requireBoundChat: true,
+        };
+    }
+    if (normalized === "get_friend_msg_history" || normalized === "get_private_file_url") {
+        return {
+            targetChatId: compositeChatId("private", rec.user_id),
+            requireBoundChat: true,
+        };
+    }
+    if (ONEBOT_GROUP_SCOPED_READ_ACTIONS.has(normalized) && rec.group_id != null) {
+        return {
+            targetChatId: compositeChatId("group", rec.group_id),
+            requireBoundChat: false,
+        };
     }
     return undefined;
 }

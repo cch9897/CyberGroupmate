@@ -338,14 +338,18 @@ export class TopicRegistry extends EventEmitter {
                     ? topic.pendingMessages[topic.pendingMessages.length - 1].timestamp
                     : topic.lastActivityAt;
 
-                if (now - lastUserMsg > 3 * 60 * 1000) {
-                    topic.exitSignals.push({
+                if (
+                    now - lastUserMsg > 3 * 60 * 1000 &&
+                    !topic.exitSignals.some(s => s.type === "TIMEOUT" && s.timestamp >= lastUserMsg)
+                ) {
+                    const signal: ExitSignal = {
                         type: "TIMEOUT",
                         confidence: 1.0,
                         reason: "3分钟无新用户消息",
                         timestamp: now,
-                    });
-                    this.emit("topic:exit", topic, topic.exitSignals[topic.exitSignals.length - 1]);
+                    };
+                    topic.exitSignals.push(signal);
+                    this.emit("topic:exit", topic, signal);
                 }
             }
         }
@@ -458,7 +462,7 @@ export class TopicRegistry extends EventEmitter {
             participants: [...(topic.participantIds ?? [])].map(String),
             keywords: Array.isArray(topic.keywords) ? topic.keywords : [],
             messageCount: topic.messageIds?.length ?? 0,
-            lastActivityAt: new Date(topic.createdAt ?? Date.now()).toISOString(),
+            lastActivityAt: new Date(topic.lastActivityAt ?? topic.createdAt ?? Date.now()).toISOString(),
             associatedMemories: topic.associatedMemories,
             callbackPotential: topic.callbackPotential,
             // 传递 triageReason：供 attend-handler 判断是否需要介入以及如何介入

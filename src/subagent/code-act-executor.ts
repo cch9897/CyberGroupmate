@@ -139,8 +139,10 @@ function formatPendingMessageLine(message: PostTaskReactionMessage, stickerDescr
         mentions: message.mentions,
         text: message.text,
         timestamp: message.timestamp,
-        replyTo: message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined,
+        replyTo: message.replyTo ?? (message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined),
+        replyToUserId: message.replyToUserId,
         replyToMsgId: message.replyToMessageId,
+        replyToText: message.replyToText,
         mediaType: message.mediaType,
         mediaInfo: message.mediaInfo,
     }, {
@@ -167,8 +169,10 @@ function formatPendingMessages(messages: PostTaskReactionMessage[], stickerDescr
             mentions: message.mentions,
             text: message.text,
             timestamp: message.timestamp,
-            replyTo: message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined,
+            replyTo: message.replyTo ?? (message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined),
+            replyToUserId: message.replyToUserId,
             replyToMsgId: message.replyToMessageId,
+            replyToText: message.replyToText,
             mediaType: message.mediaType,
             mediaInfo: message.mediaInfo,
         }, { includeMediaTags: true, stickerDescriptionLookup })
@@ -207,6 +211,7 @@ type PendingMessageDrainSource = "observation" | "turn";
 
 // ─── API 概览缓存 ───
 const _apiBriefCache = new Map<string, string>();
+const MAX_API_BRIEF_CACHE_ENTRIES = 64;
 
 /** 模块注册表缓存（运行时错误后文档注入用） */
 let _moduleRegistryCache: ModuleEntry[] | null = null;
@@ -243,6 +248,16 @@ const PLATFORM_MODULES: Record<string, string> = {
 };
 
 export function getPlatformExecutionGuidance(platform: string): string {
+    if (platform === "onebot") {
+        return [
+            "## QQ (OneBot / NapCat) 使用约定",
+            "会话 ID 必须使用复合格式：群聊 `onebot:group:<群号>`，私聊 `onebot:private:<QQ号>`；用户 ID 为 `onebot:<QQ号>`。QQ 号用于内部核验，正常聊天不念出来，也不凭外号自动猜 QQ 号（可从原消息或 `onebot.getChatMembers` 查询）。",
+            '引用回复请传 `{ replyTo: messageId }`；主动 @ 他人或触发其他 bot 必须先核实目标 QQ 号，再用 `await onebot.sendAt(chatId, userId, "正文", { replyTo })`、`sendText(chatId, "正文", { mentions: [userId], replyTo })` 或真实 `at` 消息段——纯文本 "@昵称 /指令" 不会产生真实 @，也不会触发 bot。',
+            "当有人引用回复或提及不在当前上下文中的消息、需要追溯更早聊天记录或查看完整合并转发记录时，主动调用 `await onebot.getMessage(messageId)`、`await onebot.getHistory(chatId, 20)` 或 `await onebot.getForwardMessage(forwardId)` 爬楼核实，不要凭空猜测。",
+            "需要查看消息中的图片、语音、视频或文件时，调用 `await onebot.downloadMedia(messageIdOrFile)` 下载到 `Downloads/` 后交给 `vision.see(path)` 或文件工具读取；不要直接读取 NapCat 返回的远端本地路径。",
+            '贴表情回应用 `await onebot.sendReaction(chatId, messageId, emojiId)`（支持 QQ 系统表情 ID 如 `"76"` 或十进制 Unicode 码点如 `"128077"` 表示 👍）；戳一戳用 `await onebot.pokeUser(chatId, userId)`（群聊和私聊均支持）；语音（record/audio）不支持 `replyTo`。',
+        ].join("\n");
+    }
     if (platform !== "feishu") return "";
     return [
         "## Feishu 使用约定",
@@ -274,10 +289,11 @@ export function loadApiTypeDefs(platform: string = "telegram", allowedModules?: 
         // 确保 registry 已加载（合并内置模块与动态 TS Skills）
         const registry = getModuleRegistryCache();
 
-        // 当有 allowedModules 过滤时，不使用缓存（每次 task 可能不同）；缓存键带 allowMarkSensitive。
-        const cacheKey = allowedModules ? null : `${platform}:${allowMarkSensitive ? 1 : 0}`;
-        let moduleBrief = cacheKey ? _apiBriefCache.get(cacheKey) : undefined;
-        if (!moduleBrief) {
+        // 按平台 + allowMarkSensitive + allowedModules 规范化建缓存键
+        const allowedKey = allowedModules ? [...allowedModules].sort().join(",") : "*";
+        const cacheKey = `${platform}:${allowMarkSensitive ? 1 : 0}:${allowedKey}`;
+        let moduleBrief = _apiBriefCache.get(cacheKey);
+        if (moduleBrief === undefined) {
             if (registry.length === 0) {
                 // 降级：如果 modules-docs.json 不存在且无 Skills，返回空提示
                 moduleBrief = "// API type definitions not available. Run `npm run gen:module-docs` to generate host APIs.";
@@ -299,7 +315,11 @@ export function loadApiTypeDefs(platform: string = "telegram", allowedModules?: 
                 // 生成轻量概览（包含内置模块 + TS Skills + AgentSkills）
                 moduleBrief = generateBriefOverview(filteredRegistry, allowedModules);
             }
-            if (cacheKey) _apiBriefCache.set(cacheKey, moduleBrief);
+            if (_apiBriefCache.size >= MAX_API_BRIEF_CACHE_ENTRIES) {
+                const oldestKey = _apiBriefCache.keys().next().value;
+                if (oldestKey !== undefined) _apiBriefCache.delete(oldestKey);
+            }
+            _apiBriefCache.set(cacheKey, moduleBrief);
         }
 
         return moduleBrief;
@@ -868,35 +888,45 @@ export class CodeActExecutor {
             "runtime", "fs", "skills", "mcp", "cron", "todo", "memory", "privacy", "dispatch", "vision", "shell",
         ];
         const platform = getPlatform(this.chatId);
-        const allowedSkills = new Set<string>([
+        const allowMarkSensitive = currentConfig.privacy?.allowLlmMarkSensitive !== false;
+        // systemPrompt 只包含稳定常驻模块，保持跨任务与 post-task continuation 的 prompt cache 不失效；
+        // 任务额外请求的 useSkills 概览下沉到每条任务 user message 末尾。
+        const baseAllowedSkills = new Set<string>([
             ...baseSkills,
             "dispatch",
             "emergency",  // 安全兜底：紧急拉黑始终可用，不受 baseSkills 配置影响
             platform,
-            ...(task.useSkills ?? []),
         ]);
+        const extraSkills = (task.useSkills ?? []).filter((skill) => !baseAllowedSkills.has(skill));
         const todoItems = this.memory ? this.memory.todoList(this.chatId) : [];
+        const todosText = todoItems.map((item) =>
+            item.dueAt
+                ? `- ${item.key}: ${item.content} (到期: ${formatTsForPrompt(item.dueAt)})`
+                : `- ${item.key}: ${item.content}`
+        ).join("\n");
         const systemVars = {
             personaName: this.personaName,
             personaDescription: this.personaDescription,
-            apiTypeDefs: loadApiTypeDefs(platform, allowedSkills, currentConfig.privacy?.allowLlmMarkSensitive !== false),
+            apiTypeDefs: loadApiTypeDefs(platform, baseAllowedSkills, allowMarkSensitive),
             // 隐私 prompt 指引选择性注入：fence 仅 enforce!=off 时讲；markSensitive 指引还需 allowLlmMarkSensitive。
             privacyGuidance: currentConfig.privacy?.enforce !== "off",
-            privacyMarkGuidance: currentConfig.privacy?.enforce !== "off" && currentConfig.privacy?.allowLlmMarkSensitive !== false,
+            privacyMarkGuidance: currentConfig.privacy?.enforce !== "off" && allowMarkSensitive,
             platformModule: platform,
-            hasTodos: todoItems.length > 0,
-            todosText: todoItems.map((item) =>
-                item.dueAt
-                    ? `- ${item.key}: ${item.content} (到期: ${formatTsForPrompt(item.dueAt)})`
-                    : `- ${item.key}: ${item.content}`
-            ).join("\n"),
         };
         const systemPrompt = [renderPrompt("EXECUTION", systemVars), getPlatformExecutionGuidance(platform)].filter(Boolean).join("\n\n");
 
+        // ═══ 并行预热 Sandbox（与消息媒体富化重叠，省去冷启动串行等待） ═══
+        const sandboxAcquirePromise = this.sandboxPool!.acquire(this.chatId);
+        sandboxAcquirePromise.catch(() => {});
+
+        const sentCollector = new SentMessageCollector(this.memory ?? undefined);
         let taskPrompt = task.continuationPrompt ?? "";
         let imageParts: ChatMessage["imageParts"] = [];
         let renderResult: ReturnType<ContextEngine["render"]> | null = null;
+        let sessionResult!: SessionResult;
+        let sandboxReleased = false;
 
+        try {
         if (isContinuation && task.continuationMessages?.length) {
             const enriched = await this.enrichReactionMessages(task.continuationMessages);
             taskPrompt = formatContinuationPromptFromEnrichedMessages(
@@ -966,7 +996,8 @@ export class CodeActExecutor {
                 chatTitle: ctx.chatTitle ?? ctx.groupModel?.chatTitle ?? getRawId(this.chatId),
                 taskId: task.taskId,
                 decisions: task.decisions,
-                toneGuidance: ctx.toneGuidance ?? task.decisions.map(d => d.contentDirection ?? "").filter(Boolean).join("; ") ? undefined : undefined,
+                toneGuidance: toneGuidance || undefined,
+                todosText: todosText || undefined,
                 topicSummary,
                 personContext,
                 memoryContext: memoryContextText || undefined,
@@ -977,8 +1008,6 @@ export class CodeActExecutor {
                 sessionDigests: this.globalState?.getSessionDigests(),
                 useSkills: task.useSkills,
             };
-            // 重新计算 toneGuidance（避免上面的 ternary 混乱）
-            resolveCtx.toneGuidance = toneGuidance || undefined;
 
             renderResult = this.contextEngine.render(resolveCtx);
 
@@ -988,6 +1017,14 @@ export class CodeActExecutor {
             if (renderResult.historicalContent) taskPromptParts.push(renderResult.historicalContent);
             if (renderResult.ephemeralContent) taskPromptParts.push(renderResult.ephemeralContent);
             taskPrompt = taskPromptParts.join("\n\n");
+        }
+
+        if (extraSkills.length > 0) {
+            const extraApiBrief = loadApiTypeDefs(platform, new Set(extraSkills), allowMarkSensitive).trim();
+            if (extraApiBrief && !extraApiBrief.startsWith("// API type definitions not available")) {
+                const extraSection = `## 本次任务额外 Skill API 概览\n${extraApiBrief}`;
+                taskPrompt = taskPrompt ? `${taskPrompt}\n\n${extraSection}` : extraSection;
+            }
         }
 
         // per-profile replyPrompt 的注入已下沉到 LLM 调用层（session-runner → callLLM applyReplyPrompt），
@@ -1045,54 +1082,64 @@ export class CodeActExecutor {
         // 清空 pending buffer（层 1 已经刷新了 recentMessages，此处 drain 掉残留）
         this.pendingMessages = [];
 
-        const sentCollector = new SentMessageCollector(this.memory ?? undefined);
-        const sandbox = await this.sandboxPool!.acquire(this.chatId);
+        const sandbox = await sandboxAcquirePromise;
         const deduplicateSentMessages = currentConfig.subagent?.deduplicateSentMessages !== false;
-        const bannedWords = currentConfig.subagent?.bannedWords ?? DEFAULT_BANNED_WORDS;
+        const polisherHandlesBannedWords = currentConfig.outputPolisher?.enabled === true
+            && Boolean(currentConfig.llmRouting.polisher);
+        // 启用最终输出润色模型时，禁用词由润色模型在发前一步改写消除，避免沙盒拦截触发整轮慢速 CodeAct 重试
+        const bannedWords = polisherHandlesBannedWords
+            ? []
+            : (currentConfig.subagent?.bannedWords ?? DEFAULT_BANNED_WORDS);
 
-        // 设置平台标识，供 capability-registry 和 scene.current 使用
-        await sandbox.execute(`__setPlatform(${JSON.stringify(platform)})`, 5000);
-        await sandbox.execute(`__setDuplicateMessageBlocking(${JSON.stringify(deduplicateSentMessages)})`, 5000);
-        await sandbox.execute(`__setBannedWords(${JSON.stringify(bannedWords)})`, 5000);
-        // 注册 notify 监听器收集已发消息
-        const rawChatId = getRawId(this.chatId);
-        const notifyListener = (event: Record<string, unknown>) => {
-            // 按 chatId 过滤，只收集本群组的消息
-            // sandbox 发出的事件中 chatId 是 raw ID（因为 LLM 代码使用 getRawId 注入的 chatId），
-            // 需要同时匹配 raw 和 composite 格式
-            const eventChatId = String(event.chatId ?? "");
-            if (eventChatId === this.chatId || eventChatId === rawChatId || eventChatId === "") {
-                sentCollector.collect(event);
-            }
-        };
-        sandbox.on("notify", notifyListener);
-
-        // ═══ Typing 状态指示 ═══
-        // Telegram typing 状态约 5 秒后过期，用 4 秒间隔保持活跃
+        let notifyListener: ((event: Record<string, unknown>) => void) | null = null;
         let typingTimer: ReturnType<typeof setInterval> | null = null;
-        if (this.sendTypingFn) {
-            const doTyping = () => {
-                this.sendTypingFn!(this.chatId).catch(err => {
-                    log.debug("sendTyping failed", { chatId: this.chatId, error: String(err) });
-                });
-            };
-            doTyping(); // 立即发送一次
-            typingTimer = setInterval(doTyping, 4000);
-        }
+        let unregisterPendingSignal: (() => void) | null = null;
 
-        log.info("executeWithSandbox: 开始 CodeAct session", {
-            chatId: this.chatId,
-            taskId: task.taskId,
-            historyMessages: this.session.length,
-        });
-
-        this.globalState?.updateDispatchedSubagentTask(task.taskId, {
-            status: "RUNNING",
-        });
-
-        let sessionResult: SessionResult;
-        const unregisterPendingSignal = registerPendingMessageSignal(this.chatId, this.createPendingMessageSignal());
         try {
+            // 合并为单次 IPC 设置平台标识、去重开关与禁用词列表
+            await sandbox.execute(
+                `__setPlatform(${JSON.stringify(platform)});`
+                + `__setDuplicateMessageBlocking(${JSON.stringify(deduplicateSentMessages)});`
+                + `__setBannedWords(${JSON.stringify(bannedWords)});`,
+                5000,
+            );
+            // 注册 notify 监听器收集已发消息
+            const rawChatId = getRawId(this.chatId);
+            notifyListener = (event: Record<string, unknown>) => {
+                // 按 chatId 过滤，只收集本群组的消息
+                // sandbox 发出的事件中 chatId 是 raw ID（因为 LLM 代码使用 getRawId 注入的 chatId），
+                // 需要同时匹配 raw 和 composite 格式
+                const eventChatId = String(event.chatId ?? "");
+                if (eventChatId === this.chatId || eventChatId === rawChatId || eventChatId === "") {
+                    sentCollector.collect(event);
+                }
+            };
+            sandbox.on("notify", notifyListener);
+
+            // ═══ Typing 状态指示 ═══
+            // Telegram typing 状态约 5 秒后过期，用 4 秒间隔保持活跃
+            if (this.sendTypingFn) {
+                const doTyping = () => {
+                    this.sendTypingFn!(this.chatId).catch(err => {
+                        log.debug("sendTyping failed", { chatId: this.chatId, error: String(err) });
+                    });
+                };
+                doTyping(); // 立即发送一次
+                typingTimer = setInterval(doTyping, 4000);
+                typingTimer.unref?.();
+            }
+
+            log.info("executeWithSandbox: 开始 CodeAct session", {
+                chatId: this.chatId,
+                taskId: task.taskId,
+                historyMessages: this.session.length,
+            });
+
+            this.globalState?.updateDispatchedSubagentTask(task.taskId, {
+                status: "RUNNING",
+            });
+
+            unregisterPendingSignal = registerPendingMessageSignal(this.chatId, this.createPendingMessageSignal());
             sessionResult = await runCodeActSession(
                 messages,
                 sandbox,
@@ -1119,12 +1166,22 @@ export class CodeActExecutor {
                 renderResult?.manifest,
             );
         } finally {
-            unregisterPendingSignal();
+            unregisterPendingSignal?.();
             // 停止 typing 指示
             if (typingTimer) clearInterval(typingTimer);
             // 清理监听器，释放 sandbox
-            sandbox.removeListener("notify", notifyListener);
+            if (notifyListener) sandbox.removeListener("notify", notifyListener);
             this.sandboxPool!.release(this.chatId);
+            sandboxReleased = true;
+        }
+        } catch (err) {
+            if (!sandboxReleased) {
+                sandboxAcquirePromise.then(
+                    () => this.sandboxPool!.release(this.chatId),
+                    () => {},
+                );
+            }
+            throw err;
         }
 
         const durationMs = Date.now() - startTime;
@@ -1184,8 +1241,8 @@ export class CodeActExecutor {
             executedCodeBlocks,
             summary: `${outcomeSummary}\n${thinkingTranscript}`,
             replyContent: sessionResult.turns
-                .filter((t: any) => t.role === "assistant" && t.content)
-                .map((t: any) => t.content)
+                .map((t) => t.assistantMessage?.trim())
+                .filter((msg): msg is string => Boolean(msg))
                 .join("\n") || undefined,
             sentMessages: sentCollector.allSent.map(m => ({ messageId: m.messageId, text: m.text, timestamp: m.timestamp })),
             tokensUsed: (sessionResult as any).tokensUsed ?? undefined,
@@ -1413,16 +1470,16 @@ export class CodeActExecutor {
         const rawMessages: RawMessage[] = await Promise.all(messages.map(async (message) => {
             const replyToMsgId = message.replyToMessageId;
             const inBatchReply = replyToMsgId ? messagesById.get(replyToMsgId) : undefined;
-            let replyTo = inBatchReply?.sender;
-            let replyToUserId = inBatchReply?.userId;
-            let replyToText: string | undefined;
+            let replyTo = inBatchReply?.sender ?? message.replyTo;
+            let replyToUserId = inBatchReply?.userId ?? message.replyToUserId;
+            let replyToText: string | undefined = inBatchReply ? undefined : message.replyToText;
 
             if (replyToMsgId && !inBatchReply && this.memory) {
                 try {
                     const original = this.memory.getMessageById(this.chatId, replyToMsgId);
                     if (original) {
-                        replyTo = original.displayName || original.userId || `msg#${replyToMsgId}`;
-                        replyToUserId = original.userId;
+                        replyTo = original.displayName || original.userId || replyTo || `msg#${replyToMsgId}`;
+                        replyToUserId = original.userId || replyToUserId;
                         replyToText = await resolveReplyText(original, {
                             stickerCache: this.memory,
                             visionConfig: this.visionConfig,
@@ -1430,7 +1487,7 @@ export class CodeActExecutor {
                             visionLlmConfig: this.visionLlmConfig,
                             downloadFn: this.downloadFn,
                             chatId: this.chatId,
-                        });
+                        }) ?? replyToText;
                     }
                 } catch (error) {
                     log.debug("enrichReactionMessages: reply target lookup failed", {

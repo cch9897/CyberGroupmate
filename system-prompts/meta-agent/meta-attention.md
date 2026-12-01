@@ -1,5 +1,0 @@
-{{callbacksSection}}
-
-{{attentionSetSection}}
-
-{{currentTurnInstruction}}

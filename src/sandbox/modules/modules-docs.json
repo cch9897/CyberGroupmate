@@ -405,8 +405,18 @@
       },
       {
         "name": "getMessage",
-        "brief": "根据 OneBot 消息 ID 获取消息详情。",
-        "fullDoc": "```typescript\ngetMessage(messageId: string | number): Promise<OneBotRawMessage>\n```\n\n\n根据 OneBot 消息 ID 获取消息详情。\n\n**示例：**\n```typescript\nconst msg = await onebot.getMessage(794582600);\n```"
+        "brief": "根据 OneBot 消息 ID 获取消息详情（在别人回复或提及某条不在上下文中的消息时，用于爬楼获取原消息内容与发送者）。",
+        "fullDoc": "```typescript\ngetMessage(messageId: string | number): Promise<OneBotRawMessage>\n```\n\n\n根据 OneBot 消息 ID 获取消息详情（在别人回复或提及某条不在上下文中的消息时，用于爬楼获取原消息内容与发送者）。\n\n**示例：**\n```typescript\nconst msg = await onebot.getMessage(794582600);\n```"
+      },
+      {
+        "name": "getHistory",
+        "brief": "拉取指定群聊或私聊的最近历史消息（自动标准化 text、mentions、replyToMessageId 与 mediaInfo）。",
+        "fullDoc": "```typescript\ngetHistory(chatId: string | number, count?: number): Promise<OneBotRawMessage[]>\n```\n\n\n拉取指定群聊或私聊的最近历史消息（自动标准化 text、mentions、replyToMessageId 与 mediaInfo）。\n\n**示例：**\n```typescript\nconst msgs = await onebot.getHistory(chatId, 20);\n```"
+      },
+      {
+        "name": "getForwardMessage",
+        "brief": "根据合并转发 ID（forward 段的 id 或 resid）展开获取合并转发聊天记录详情。",
+        "fullDoc": "```typescript\ngetForwardMessage(forwardId: string | number): Promise<{ id: string; text: string; messages: OneBotRawMessage[] }>\n```\n\n\n根据合并转发 ID（forward 段的 id 或 resid）展开获取合并转发聊天记录详情。\n\n**示例：**\n```typescript\nconst fwd = await onebot.getForwardMessage(\"7382910\");\n```"
       },
       {
         "name": "callApi",
@@ -485,18 +495,38 @@
       },
       {
         "name": "sendTyping",
-        "brief": "OneBot 无 typing 指示，此方法为 no-op。",
-        "fullDoc": "```typescript\nsendTyping(chatId: string | number): Promise<void>\n```\n\n\nOneBot 无 typing 指示，此方法为 no-op。"
+        "brief": "触发输入中状态：私聊会向对方显示“正在输入…”（NapCat `set_input_status`），群聊无此协议能力故静默忽略。",
+        "fullDoc": "```typescript\nsendTyping(chatId: string | number): Promise<void>\n```\n\n\n触发输入中状态：私聊会向对方显示“正在输入…”（NapCat `set_input_status`），群聊无此协议能力故静默忽略。"
       },
       {
         "name": "deleteMessages",
-        "brief": "撤回消息。",
-        "fullDoc": "```typescript\ndeleteMessages(chatId: string | number, messageIds: Array<string | number>): Promise<void>\n```\n\n\n撤回消息。\n\n**示例：**\n```typescript\nawait onebot.deleteMessages(chatId, [messageId]);\n```"
+        "brief": "撤回消息。群聊与私聊均支持（私聊仅能撤回自己发的）。",
+        "fullDoc": "```typescript\ndeleteMessages(chatId: string | number, messageIds: Array<string | number>): Promise<void>\n```\n\n\n撤回消息。群聊与私聊均支持（私聊仅能撤回自己发的）。\n\n**示例：**\n```typescript\nawait onebot.deleteMessages(chatId, [messageId]);\n```"
+      },
+      {
+        "name": "sendReaction",
+        "brief": "给一条消息添加表情回应（NapCat `set_msg_emoji_like`）。 emoji 支持 QQ 系统表情 ID（如 \"76\" 赞）或十进制 Unicode 码点字符串（如 \"128077\" 表示 👍）。",
+        "fullDoc": "```typescript\nsendReaction(chatId: string | number, messageId: string | number, emoji: string | number): Promise<unknown>\n```\n\n\n给一条消息添加表情回应（NapCat `set_msg_emoji_like`）。\nemoji 支持 QQ 系统表情 ID（如 \"76\" 赞）或十进制 Unicode 码点字符串（如 \"128077\" 表示 👍）。\n\n**示例：**\n```typescript\nawait onebot.sendReaction(chatId, messageId, \"128077\");\n```"
+      },
+      {
+        "name": "pokeUser",
+        "brief": "戳一戳（群聊走 `group_poke`，私聊走 `friend_poke`；私聊可省略 userId 默认戳对端）。",
+        "fullDoc": "```typescript\npokeUser(chatId: string | number, userId?: string | number): Promise<unknown>\n```\n\n\n戳一戳（群聊走 `group_poke`，私聊走 `friend_poke`；私聊可省略 userId 默认戳对端）。\n\n**示例：**\n```typescript\nawait onebot.pokeUser(groupChatId, \"123456\");\nawait onebot.pokeUser(privateChatId);\n```"
+      },
+      {
+        "name": "getChatMembers",
+        "brief": "获取群成员列表（NapCat `get_group_member_list`）。仅群聊。",
+        "fullDoc": "```typescript\ngetChatMembers(chatId: string | number): Promise<unknown[]>\n```\n\n\n获取群成员列表（NapCat `get_group_member_list`）。仅群聊。\n\n**示例：**\n```typescript\nconst members = await onebot.getChatMembers(groupChatId);\n```"
       },
       {
         "name": "downloadMedia",
         "brief": "下载 QQ 媒体到 CyberGroupmate 本机 workspace/Downloads/。 mediaRef 可以是图片/媒体 file、URL、base64/data URL，也可以直接传 OneBot 消息 ID； 传消息 ID 时会通过 NapCat get_msg 解析消息里的图片/媒体段。",
         "fullDoc": "```typescript\ndownloadMedia(mediaRef: string | number): Promise<string>\n```\n\n\n下载 QQ 媒体到 CyberGroupmate 本机 workspace/Downloads/。\nmediaRef 可以是图片/媒体 file、URL、base64/data URL，也可以直接传 OneBot 消息 ID；\n传消息 ID 时会通过 NapCat get_msg 解析消息里的图片/媒体段。\n\n**示例：**\n```typescript\nconst localPath = await onebot.downloadMedia(794582600);\n```"
+      },
+      {
+        "name": "callApi",
+        "brief": "通用 NapCat passthrough（受 guide 白名单限制）。 仅披露过 guide 的 action 可调用；`action` 可带或不带开头 `/`。",
+        "fullDoc": "```typescript\ncallApi(action: string, params?: Record<string, unknown>): Promise<unknown>\n```\n\n\n通用 NapCat passthrough（受 guide 白名单限制）。\n仅披露过 guide 的 action 可调用；`action` 可带或不带开头 `/`。\n\n**示例：**\n```typescript\nconst history = await onebot.callApi(\"get_group_msg_history\", { group_id: 123, count: 20 });\n```"
       }
     ],
     "typeDefs": "interface OneBotMessageAck {\n    /** 实际发送载荷中的真实 @ 目标；空数组表示没有 @。仅发送回执，不证明 bot 已回复。 */\n    mentions?: Array<{ userId: string; isAll?: boolean }>;\n    senderUserId?: string;\n    message_id?: unknown;\n    id?: unknown;\n    chatId?: string | number;\n    group_id?: string | number;\n    user_id?: string | number;\n}\n\ninterface OneBotMediaPayload {\n    type?: string;\n    file?: string;\n    url?: string;\n    caption?: string;\n    fileName?: string;\n}\n\ninterface OneBotRawMessage {\n    message_id?: string | number;\n    real_id?: string | number;\n    time?: number;\n    message_type?: \"private\" | \"group\" | string;\n    sender?: Record<string, unknown>;\n    message?: unknown;\n    raw_message?: string;\n    /** 解析后的 OneBot 消息段数组。 */\n    messageSegments?: OneBotMessageSegment[];\n    /** 从 text/at/face/mface 等段提取的人类可读文本。 */\n    text?: string;\n    /** 消息里出现的 @ 对象，含 \"all\" 和当前 bot 被 @ 的标记。 */\n    mentions?: Array<{\n        userId: string;\n        rawUserId: string;\n        displayName?: string;\n        isAll?: boolean;\n        isSelf?: boolean;\n    }>;\n    /** 是否 @ 了当前 bot 或 @ 全体成员。 */\n    mentionsAgent?: boolean;\n    replyToMessageId?: string;\n    mediaInfo?: Record<string, unknown>;\n    [key: string]: unknown;\n}\n\ninterface OneBotMessageSegment {\n    type: string;\n    data?: Record<string, unknown>;\n}\n\ntype OneBotMessage = string | OneBotMessageSegment[];\n\ninterface OneBotSendMessageOptions {\n    /** 回复指定消息 ID。会在消息段数组前自动插入 OneBot reply 段。 */\n    replyTo?: string | number;\n    /** 发送前自动插入一个或多个 @ 段。支持 QQ 号、\"all\"、onebot:<qq>、onebot:private:<qq>、数组或逗号分隔字符串。 */\n    mentions?: Array<string | number> | string | number;\n}\n\ntype OneBotNativeParams = Record<string, unknown>;"

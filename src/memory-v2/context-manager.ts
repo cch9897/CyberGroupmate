@@ -629,10 +629,13 @@ function shrinkMessagesToFit(
     const result = entries.map((entry) => {
         if (entry.tokens <= perMessage) return entry;
         truncated = true;
-        const content = truncateContentToTokens(entry.message.content, perMessage);
+        const imageTokens = (entry.message.imageParts?.length ?? 0) * IMAGE_PART_TOKENS;
+        const textBudget = Math.max(MIN_TOKENS_PER_MESSAGE, perMessage - imageTokens);
+        const content = truncateContentToTokens(entry.message.content, textBudget);
+        const shrunkMessage: ChatMessage = { ...entry.message, content, reasoning: undefined };
         return {
-            message: { ...entry.message, content, reasoning: undefined },
-            tokens: estimateTokens(content),
+            message: shrunkMessage,
+            tokens: estimateMessageTokens(shrunkMessage),
         };
     });
 
@@ -873,7 +876,7 @@ async function compactWithBriefing(
     });
 
     // 摘要生成成功但仍然超窗（受保护消息或尾部本身过大）→ 继续强制裁剪
-    if (shouldCompact(result, effectiveBudget, options?.targetLlmConfig, options?.overheadTokens)) {
+    if (shouldCompact(result, effectiveBudget, trimOptions.targetLlmConfig, options?.overheadTokens)) {
         log.warn("compact: 摘要后仍超预算，追加强制裁剪", { afterTokens });
         return forceTrim(result, effectiveBudget, {
             ...trimOptions,
@@ -919,7 +922,11 @@ async function generateBriefing(
     ];
 
     try {
-        const response = await callLLMWithFallback(briefingMessages, llmConfigs, { caller: "context-manager", timeoutMs: resolveComponentTimeout("compact") });
+        const response = await callLLMWithFallback(briefingMessages, llmConfigs, {
+            caller: "context-manager",
+            timeoutMs: resolveComponentTimeout("compact"),
+            thinkingLevel: "none",
+        });
         const briefing = response.content.trim();
 
         if (!briefing) {

@@ -107,7 +107,9 @@ onebot.d.ts — QQ / OneBot 平台 API 系统注入的 OneBot host proxy 接口�
 - `useFiles`: 加载 OneBot/NapCat 文件指南。用于图片/语音/文件解析、群文件系统、文件 URL 和跨机器媒体处理注意事项；调用本方法只披露指南。
 - `useUsersAndProfile`: 加载 OneBot/NapCat 用户与资料指南。用于好友列表、陌生人资料、最近会话、点赞、好友请求和账号资料等成组能力；调用本方法只披露指南。
 - `useSystemUtilities`: 加载 OneBot/NapCat 工具指南。用于版本/状态探测、发送能力检查、OCR、URL 安全检查、频道资料和 AI 语音等低频能力；调用本方法只披露指南。
-- `getMessage`: 根据 OneBot 消息 ID 获取消息详情。
+- `getMessage`: 根据 OneBot 消息 ID 获取消息详情（在别人回复或提及某条不在上下文中的消息时，用于爬楼获取原消息内容与发送者）。
+- `getHistory`: 拉取指定群聊或私聊的最近历史消息（自动标准化 text、mentions、replyToMessageId 与 mediaInfo）。
+- `getForwardMessage`: 根据合并转发 ID（forward 段的 id 或 resid）展开获取合并转发聊天记录详情。
 - `callApi`: 调用 OneBot/NapCat 原生 action，参数保持平台原始 params 对象。 这是新增能力的首选入口；旧 sendText/sendMedia wrapper 只保留兼容，不再扩展新平台参数。
 - `send_group_msg`: OneBot 原生 send_group_msg(params)。参数名和行为保持 OneBot/NapCat 原样。
 - `send_private_msg`: OneBot 原生 send_private_msg(params)。参数名和行为保持 OneBot/NapCat 原样。
@@ -123,9 +125,13 @@ onebot.d.ts — QQ / OneBot 平台 API 系统注入的 OneBot host proxy 接口�
 - `sendSticker`: 发送贴纸或图片表情。兼容 wrapper，冻结为兜底用法；新参数优先用 OneBot 原生 action。 受 vision.sticker_sending_mode 策略约束：allow_listed 模式下仅允许发送贴纸库允许列表（Dashboard 已启用）中的贴纸， 被拦截时应改用 searchStickers 查找可发送的贴纸。
 - `searchStickers`: 搜索贴纸库中当前策略允许发送的贴纸（allow_listed 模式仅返回已启用的贴纸；disallow_all 返回空）。 按贴纸关联 emoji 或描述关键词过滤（多个关键词为 AND 关系）；不传条件时返回最新的可发送贴纸。
 - `sendFace`: 发送 QQ 系统表情（CQ face）。兼容 wrapper，冻结为兜底用法；新参数优先用 OneBot 原生 action。
-- `sendTyping`: OneBot 无 typing 指示，此方法为 no-op。
-- `deleteMessages`: 撤回消息。
+- `sendTyping`: 触发输入中状态：私聊会向对方显示“正在输入…”（NapCat `set_input_status`），群聊无此协议能力故静默忽略。
+- `deleteMessages`: 撤回消息。群聊与私聊均支持（私聊仅能撤回自己发的）。
+- `sendReaction`: 给一条消息添加表情回应（NapCat `set_msg_emoji_like`）。 emoji 支持 QQ 系统表情 ID（如 "76" 赞）或十进制 Unicode 码点字符串（如 "128077" 表示 👍）。
+- `pokeUser`: 戳一戳（群聊走 `group_poke`，私聊走 `friend_poke`；私聊可省略 userId 默认戳对端）。
+- `getChatMembers`: 获取群成员列表（NapCat `get_group_member_list`）。仅群聊。
 - `downloadMedia`: 下载 QQ 媒体到 CyberGroupmate 本机 workspace/Downloads/。 mediaRef 可以是图片/媒体 file、URL、base64/data URL，也可以直接传 OneBot 消息 ID； 传消息 ID 时会通过 NapCat get_msg 解析消息里的图片/媒体段。
+- `callApi`: 通用 NapCat passthrough（受 guide 白名单限制）。 仅披露过 guide 的 action 可调用；`action` 可带或不带开头 `/`。
 
 ## privacy
 modules/privacy.d.ts — 隐私分级模块类型定义 全局 visibility 兜底：系统会按 chat 分级（private / shared）在代码层拦截跨会话的隐私泄露。 你不需要手动检查权限——读取其它私密会话的数据会被自动过滤/遮蔽，从私密会话向外发送/派发会直接报错。 本模块让你可以「主动收紧」：把某个会话标记为敏感（只进不出），以及查询某会话当前的隐私状态。

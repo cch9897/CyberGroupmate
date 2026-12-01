@@ -4,13 +4,14 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 
-import { loadApiTypeDefs, refreshModuleRegistryCache } from "../src/subagent/code-act-executor.js";
+import { loadApiTypeDefs, refreshModuleRegistryCache, getPlatformExecutionGuidance } from "../src/subagent/code-act-executor.js";
 import { loadModuleRegistry, lookupFullDocs } from "../src/sandbox/modules/module-registry.js";
 import { createOneBotClientProxy } from "../src/sandbox/modules/onebot/index.js";
 import type { CapabilityRegistryEnv } from "../src/sandbox/capability-registry.js";
 import { OneBotAdapter } from "../src/adapter/onebot-adapter.js";
 import { NotificationCenter } from "../src/event/notification-center.js";
-import type { OneBotConfig } from "../src/core/config.js";
+import { clearConfigCache, loadConfig, type OneBotConfig } from "../src/core/config.js";
+import { createSandboxHostCallHandler } from "../src/sandbox/host-call-handler.js";
 
 function makeNC(): NotificationCenter {
     return new NotificationCenter(join(tmpdir(), `onebot-guides-${randomUUID()}.jsonl`), false);
@@ -36,11 +37,21 @@ describe("OneBot NapCat builtin guides", () => {
         assert.ok(brief.includes("sendMedia"));
         assert.ok(brief.includes("downloadMedia"));
         assert.ok(brief.includes("getMessage"));
+        assert.ok(brief.includes("getHistory"));
+        assert.ok(brief.includes("getForwardMessage"));
+        assert.ok(brief.includes("sendReaction"));
+        assert.ok(brief.includes("pokeUser"));
+        assert.ok(brief.includes("getChatMembers"));
         assert.ok(brief.includes("useMessages"));
         assert.ok(brief.includes("useGroupAdministration"));
         assert.ok(brief.includes("useFiles"));
         assert.ok(brief.includes("useUsersAndProfile"));
         assert.ok(brief.includes("useSystemUtilities"));
+
+        const guidance = getPlatformExecutionGuidance("onebot");
+        assert.match(guidance, /onebot:group:/);
+        assert.match(guidance, /getMessage/);
+        assert.match(guidance, /getForwardMessage/);
 
         assert.equal(brief.includes("set_group_ban"), false);
         assert.equal(brief.includes("get_credentials"), false);
@@ -225,8 +236,73 @@ describe("OneBot NapCat builtin guides", () => {
                 () => adapter.handleCall("onebot.callApi", ["set_group_leave", { group_id: 1 }]),
                 /blocked by sandbox policy/,
             );
+            await assert.rejects(
+                () => adapter.handleCall("onebot.callApi", ["totally_unknown_napcat_action", {}]),
+                /not in the OneBot NapCat allowlist/,
+            );
         } finally {
             nc.dispose();
+        }
+    });
+
+    it("enforces bound-chat and privacy boundaries on OneBot history/contact reads in sandbox host-call-handler", async () => {
+        try {
+            const config = loadConfig(new URL("./onebot-host-policy.missing.yaml", import.meta.url).pathname, true);
+            const calls: Array<{ method: string; args: unknown[] }> = [];
+            const handler = createSandboxHostCallHandler("onebot:group:42", {
+                appConfig: config,
+                globalState: {},
+                accumulator: {},
+                memory: {
+                    getGroupModel: (key: string) => key === "onebot:group:999"
+                        ? { markedSensitive: true }
+                        : key === "onebot:private:888"
+                            ? { isDirectMessage: true }
+                            : null,
+                },
+                adapters: [{
+                    platform: "onebot",
+                    canHandle: (m: string) => m.startsWith("onebot.") || m.startsWith("qq."),
+                    getWriteMethods: () => ["onebot.sendText"],
+                    handleCall: async (method: string, args: unknown[]) => {
+                        calls.push({ method, args });
+                        return { ok: true };
+                    },
+                }],
+                sandbox: {},
+                sandboxPool: {},
+                mcpBridge: {},
+                buildEnvPlan: () => ({ hostVisible: {}, sandboxVisible: {}, managedKeys: [] }),
+                getCurrentEnvPlan: () => ({ hostVisible: {}, sandboxVisible: {}, managedKeys: [] }),
+                setCurrentEnvPlan: () => undefined,
+                applyHostManagedEnv: () => undefined,
+            } as any);
+
+            // 允许读取绑定群自身历史
+            assert.deepEqual(await handler("onebot.getHistory", ["onebot:group:42", 10]), { ok: true });
+            assert.deepEqual(await handler("onebot.callApi", ["get_group_msg_history", { group_id: 42, count: 10 }]), { ok: true });
+            assert.equal(calls.length, 2);
+
+            // 禁止跨群/跨私聊拉历史或拉全局最近联系人
+            await assert.rejects(
+                handler("onebot.getHistory", ["onebot:group:100", 10]),
+                /only allows reads from the bound chat/,
+            );
+            await assert.rejects(
+                handler("onebot.callApi", ["get_friend_msg_history", { user_id: 888, count: 10 }]),
+                /target chat is private|only allows reads from the bound chat/,
+            );
+            await assert.rejects(
+                handler("onebot.callApi", ["get_recent_contact", {}]),
+                /global recent-contact discovery/,
+            );
+            await assert.rejects(
+                handler("onebot.getChatMembers", ["onebot:group:999"]),
+                /target chat is private/,
+            );
+            assert.equal(calls.length, 2);
+        } finally {
+            clearConfigCache();
         }
     });
 

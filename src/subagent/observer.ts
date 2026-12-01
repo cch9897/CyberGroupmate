@@ -200,6 +200,9 @@ export class Observer {
             mentions: readMessageMentions(m.event.mentions),
             timestamp: new Date(m.timestamp).toISOString(),
             replyToMessageId: m.event.replyToMessageId ? String(m.event.replyToMessageId) : undefined,
+            replyTo: typeof (m.event as any).replyTo === "string" ? (m.event as any).replyTo : undefined,
+            replyToUserId: typeof (m.event as any).replyToUserId === "string" ? (m.event as any).replyToUserId : undefined,
+            replyToText: typeof (m.event as any).replyToText === "string" ? (m.event as any).replyToText : undefined,
             mediaType: (m.event as any).mediaInfo?.type ?? undefined,
             mediaInfo: (m.event as any).mediaInfo ? JSON.stringify((m.event as any).mediaInfo) : undefined,
         }));

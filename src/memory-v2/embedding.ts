@@ -24,6 +24,24 @@ export type { EmbeddingConfig, SimilarityMetric } from "../core/config.js";
 const MAX_RETRIES = 3;
 const RETRY_DELAYS = [500, 1000, 2000];
 const LOCAL_DIMENSIONS = 128;
+const DEFAULT_EMBEDDING_TIMEOUT_MS = 15_000;
+
+function isRetryableEmbeddingError(err: unknown): boolean {
+    if (!err || typeof err !== "object") return false;
+    const name = "name" in err && typeof err.name === "string" ? err.name : "";
+    if (name === "TimeoutError" || name === "AbortError") return true;
+    if (!(err instanceof Error)) return false;
+
+    const cause = (err as { cause?: { code?: unknown; message?: unknown } }).cause;
+    const causeCode = typeof cause?.code === "string" ? cause.code : "";
+    const causeMsg = typeof cause?.message === "string" ? cause.message : "";
+    const combined = `${err.message} ${causeCode} ${causeMsg}`;
+
+    return (
+        /\b(429|500|502|503|504)\b/.test(err.message) ||
+        /fetch failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|socket hang up|UND_ERR_(CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET)/i.test(combined)
+    );
+}
 
 // ─── 主入口 ───
 
@@ -36,7 +54,7 @@ const LOCAL_DIMENSIONS = 128;
  */
 export async function embed(
     texts: string[],
-    config: EmbeddingConfig,
+    config: EmbeddingConfig & { timeoutMs?: number },
 ): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
 
@@ -60,13 +78,14 @@ export async function embed(
  */
 async function callEmbeddingAPI(
     texts: string[],
-    config: EmbeddingConfig,
+    config: EmbeddingConfig & { timeoutMs?: number },
 ): Promise<Float32Array[]> {
     const baseUrl = config.baseUrl.replace(/\/$/, "");
     const model = config.model;
     const dimensions = config.dimensions;
+    const timeoutMs = config.timeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS;
 
-    log.debug("embed: API 调用", { count: texts.length, model, dimensions, baseUrl });
+    log.debug("embed: API 调用", { count: texts.length, model, dimensions, baseUrl, timeoutMs });
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
         try {
@@ -81,6 +100,7 @@ async function callEmbeddingAPI(
                     input: texts,
                     dimensions,
                 }),
+                signal: AbortSignal.timeout(timeoutMs),
             });
 
             if (!response.ok) {
@@ -96,16 +116,11 @@ async function callEmbeddingAPI(
             const sorted = data.data.sort((a, b) => a.index - b.index);
             return sorted.map(d => new Float32Array(d.embedding));
         } catch (err) {
-            const isRetryable = err instanceof Error && (
-                err.message.includes("429") ||
-                err.message.includes("500") ||
-                err.message.includes("502") ||
-                err.message.includes("503")
-            );
+            const isRetryable = isRetryableEmbeddingError(err);
 
             if (isRetryable && attempt < MAX_RETRIES) {
                 const delay = RETRY_DELAYS[attempt] ?? 2000;
-                log.warn("embed: API 重试", { attempt: attempt + 1, delay });
+                log.warn("embed: API 重试", { attempt: attempt + 1, delay, error: String(err) });
                 await new Promise(r => setTimeout(r, delay));
                 continue;
             }

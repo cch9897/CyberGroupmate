@@ -31,6 +31,8 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 
 /** pendingAsyncErrors 容量上限：防病态循环写爆内存，超限丢弃最旧的 */
 const MAX_PENDING_ASYNC_ERRORS = 20;
+/** 单次 [meta-api] 自动日志结果序列化上限，防止大结果直接塞爆 observation 与 metaSessionHistory */
+const MAX_META_API_AUTO_LOG_CHARS = 8_192;
 
 export class MetaSandbox {
     private readonly context: Context;
@@ -113,7 +115,11 @@ export class MetaSandbox {
                             const result = normalizeProgrammaticTimestamps(
                                 await (child as (...params: unknown[]) => unknown).apply(value, args)
                             );
-                            this.pushConsoleEntry("log", [`[meta-api] ${childPath} ->`, result]);
+                            const serialized = stringifyForConsole(result);
+                            const loggedResult = serialized.length > MAX_META_API_AUTO_LOG_CHARS
+                                ? `${serialized.slice(0, MAX_META_API_AUTO_LOG_CHARS)}...[truncated ${serialized.length - MAX_META_API_AUTO_LOG_CHARS} chars]`
+                                : serialized;
+                            this.pushConsoleEntry("log", [`[meta-api] ${childPath} ->`, loggedResult]);
                             return result;
                         })();
                         // 安全 catch：挂上反应即视为已处理，agent 未 await 的悬空拒绝不再升级为

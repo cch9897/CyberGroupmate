@@ -35,6 +35,7 @@ const META_HISTORY_SECTION_ALLOWLIST = new Set([
     "meta.attend_header",
     "meta.topic_digests",
     "meta.messages",
+    "meta.profiles",
     "meta.group_model",
 ]);
 
@@ -57,6 +58,7 @@ export interface MetaSessionHandlerDeps {
 export function createMetaSessionHandler(deps: MetaSessionHandlerDeps): MetaSessionHandler {
     const engine = new ContextEngine("meta-agent");
     engine.registerAll(getMetaProviders());
+    let lastHistoryHeadSignature: string | null = null;
 
     const handler: MetaSessionHandler = async (
         entries: AttentionQueueEntry[],
@@ -71,7 +73,14 @@ export function createMetaSessionHandler(deps: MetaSessionHandlerDeps): MetaSess
             throw new Error("Meta session requires at least one LLM profile");
         }
 
-        const sessionHistory = loadMetaSessionHistory(deps);
+        const { history: sessionHistory, evicted } = loadMetaSessionHistory(deps);
+        const headSignature = sessionHistory.length > 0
+            ? `${sessionHistory[0].role}:${sessionHistory[0].content}`
+            : null;
+        if (evicted || (lastHistoryHeadSignature !== null && headSignature !== lastHistoryHeadSignature)) {
+            engine.ledger.reset();
+        }
+        lastHistoryHeadSignature = headSignature;
         const { messages, renderTrees, contextManifest, historySeedMessage } = await buildMetaMessages(deps, engine, sessionHistory, entries, callbacks);
         enforceMetaTokenBudget(messages, llmConfigs[0]);
         const initialMessageCount = messages.length;
@@ -117,6 +126,7 @@ export function createMetaSessionHandler(deps: MetaSessionHandlerDeps): MetaSess
 
     handler.resetMetaSessionContext = () => {
         engine.ledger.reset();
+        lastHistoryHeadSignature = null;
         deps.setActiveUserProfilesForDispatch?.(new Map());
         log.info("Meta session handler context 已重置");
     };
@@ -154,7 +164,7 @@ function enforceMetaTokenBudget(messages: ChatMessage[], llmConfig?: LLMConfig):
     messages.splice(0, messages.length, ...trimmed.messages);
 }
 
-function loadMetaSessionHistory(deps: MetaSessionHandlerDeps): ChatMessage[] {
+function loadMetaSessionHistory(deps: MetaSessionHandlerDeps): { history: ChatMessage[]; evicted: boolean } {
     const sessionHistory: ChatMessage[] = deps.globalState.getMetaSessionHistory().flatMap((message) => {
         const content = normalizeMetaSessionHistoryContent(message);
         if (!content) {
@@ -166,8 +176,8 @@ function loadMetaSessionHistory(deps: MetaSessionHandlerDeps): ChatMessage[] {
             ...(message.reasoning ? { reasoning: message.reasoning } : {}),
         }];
     });
-    trimMetaSessionHistoryWindow(sessionHistory);
-    return sessionHistory;
+    const trimResult = trimMetaSessionHistoryWindow(sessionHistory);
+    return { history: sessionHistory, evicted: trimResult.trimmed };
 }
 
 async function buildMetaMessages(
@@ -243,11 +253,13 @@ async function buildMetaMessages(
         });
     }
 
+    const contextManifest = mergeContextManifests(manifests);
+
     return {
         messages,
         renderTrees,
-        contextManifest: mergeContextManifests(manifests),
-        historySeedMessage: buildHistorySeedMessage(mergeContextManifests(manifests)),
+        contextManifest,
+        historySeedMessage: buildHistorySeedMessage(contextManifest),
     };
 }
 
@@ -411,7 +423,9 @@ async function buildMetaResolveContext(
     const isDirectMessage = groupModel?.isDirectMessage ?? inferDirectMessageFromChatId(entry.chatId) ?? entry.directAddressReason === "DM";
     const chatType = isSyntheticMeta ? "系统" : deriveChatType(isDirectMessage);
     const recentMessageContext = buildRecentMessageContext(deps.memory, entry, isSyntheticMeta);
-    const activeUserProfiles = isSyntheticMeta ? [] : buildActiveUserProfiles({ ...entry, recentMessages: recentMessageContext.messages }, deps.memory);
+    const activeUserProfiles = isSyntheticMeta
+        ? []
+        : buildActiveUserProfiles({ ...entry, recentMessages: recentMessageContext.messages }, deps.memory, groupModel);
     const visionConfig = deps.getVisionConfig?.() ?? loadConfig().vision;
 
     return {
@@ -565,10 +579,11 @@ function enrichTopicDigests(
     });
 }
 
-function buildActiveUserProfiles(
+export function buildActiveUserProfiles(
     entry: AttentionQueueEntry,
     memory: Pick<IMemoryStoreV2, "getProfilesForChat" | "getPersonIdentity">
         & Partial<Pick<IMemoryStoreV2, "getPersonProfile" | "getGroupModel">>,
+    groupModel?: { chatTitle?: string | null } | null,
 ): ActiveUserProfile[] {
     const recentMessages = entry.recentMessages ?? [];
     const directUserIds = getDirectAddressUserIds(entry);
@@ -590,6 +605,10 @@ function buildActiveUserProfiles(
 
     const profiles = memory.getProfilesForChat(entry.chatId);
     const profilesByUserId = new Map(profiles.map((profile) => [profile.userId, profile]));
+    const resolvedGroupModel = groupModel !== undefined
+        ? groupModel
+        : memory.getGroupModel?.(getGroupModelKey(entry.chatId));
+    const currentChatLabel = `${resolvedGroupModel?.chatTitle?.trim() || entry.chatId}(${entry.chatId})`;
     const result: ActiveUserProfile[] = [];
 
     for (const userId of [...directUserIds].slice(0, 12)) {
@@ -601,11 +620,12 @@ function buildActiveUserProfiles(
             profile?.relationToAgent ? `当前场景: ${profile.relationToAgent}` : "",
         ].filter(Boolean);
         const fallbackName = relevantMessages.find((message) => message.userId === userId)?.displayName;
+        const labelName = fallbackName?.trim() || identity?.displayName?.trim() || userId;
         result.push({
             userId,
             displayName: fallbackName || identity?.displayName || userId,
-            userLabel: formatUserLabel(memory, userId, fallbackName),
-            currentChatLabel: formatChatLabel(memory, entry.chatId),
+            userLabel: `${labelName}(${userId})`,
+            currentChatLabel,
             aliases: identity?.aliases ?? [],
             dunbarTier: profile?.dunbarTier,
             rapport: typeof profile?.affinityScore === "number" ? Math.round(profile.affinityScore) : undefined,

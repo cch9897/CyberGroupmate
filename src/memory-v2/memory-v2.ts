@@ -64,6 +64,31 @@ import type {
 
 const log = createLogger("memory-v2");
 
+// ─── 非向量读取列白名单（避免 SELECT * 拉取无用 embedding BLOB） ───
+
+const TOPIC_COLUMNS_NO_EMBEDDING =
+    "id, pipeline_topic_id, chat_id, label, summary, key_points, participants, keywords, " +
+    "message_ids, message_count, started_at, ended_at, sentiment, related_topic_ids, " +
+    "was_engaged, intervention_count, associated_memories, callback_potential, created_at, updated_at";
+
+const TOPIC_COLUMNS_NO_EMBEDDING_PREFIXED =
+    "t.id, t.pipeline_topic_id, t.chat_id, t.label, t.summary, t.key_points, t.participants, t.keywords, " +
+    "t.message_ids, t.message_count, t.started_at, t.ended_at, t.sentiment, t.related_topic_ids, " +
+    "t.was_engaged, t.intervention_count, t.associated_memories, t.callback_potential, t.created_at, t.updated_at";
+
+const CORE_FACT_COLUMNS_NO_EMBEDDING =
+    "id, subject, content, category, confidence, source, source_chat_id, source_chat_title, " +
+    "source_topic_id, source_topic_label, source_message_ids, source_interaction_ids, " +
+    "observed_at, visibility, sensitivity, created_at, updated_at, expires_at";
+
+const SESSION_DIGEST_COLUMNS_NO_EMBEDDING =
+    "id, created_at, kind, actor_type, actor_id, source_chat_id, source_chat_title, " +
+    "target_chat_id, task_id, run_id, content, tags, importance, visibility, metadata";
+
+const SESSION_DIGEST_COLUMNS_NO_EMBEDDING_PREFIXED =
+    "sd.id, sd.created_at, sd.kind, sd.actor_type, sd.actor_id, sd.source_chat_id, sd.source_chat_title, " +
+    "sd.target_chat_id, sd.task_id, sd.run_id, sd.content, sd.tags, sd.importance, sd.visibility, sd.metadata";
+
 // ─── JSON 工具函数 ───
 
 function toJSON(value: unknown): string {
@@ -214,6 +239,10 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         this.db = new Database(dbPath);
         this.db.pragma("journal_mode = WAL");
         this.db.pragma("foreign_keys = ON");
+        this.db.pragma("synchronous = NORMAL");
+        this.db.pragma("busy_timeout = 5000");
+        this.db.pragma("cache_size = -16000");
+        this.db.pragma("temp_store = MEMORY");
         this.embeddingConfig = options?.embeddingConfig;
         this.initTables();
         this.sqliteVecAvailable = this.tryLoadSqliteVec();
@@ -225,6 +254,11 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             hasEmbedding: !!this.embeddingConfig,
             sqliteVec: this.sqliteVecAvailable,
         });
+    }
+
+    /** 在 SQLite 事务中执行同步操作（better-sqlite3 自动支持嵌套 savepoint） */
+    runInTransaction<T>(fn: () => T): T {
+        return this.db.transaction(fn)();
     }
 
     /** 获取当前 embedding 配置（供 reflection 等外部模块使用） */
@@ -366,11 +400,13 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             );
             CREATE INDEX IF NOT EXISTS idx_topics_chat_date ON topics(chat_id, started_at);
             CREATE INDEX IF NOT EXISTS idx_topics_pipeline_id ON topics(pipeline_topic_id);
+            CREATE INDEX IF NOT EXISTS idx_topics_started ON topics(started_at);
 
             -- 个体身份（全局，跨群）
             CREATE TABLE IF NOT EXISTS person_identities (
                 user_id TEXT PRIMARY KEY,
                 display_name TEXT NOT NULL DEFAULT '',
+                username TEXT,
                 aliases TEXT NOT NULL DEFAULT '[]',
                 total_message_count INTEGER DEFAULT 0,
                 last_seen_at TEXT,
@@ -401,6 +437,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 chat_id TEXT NOT NULL,
                 dunbar_tier INTEGER NOT NULL DEFAULT 4,
                 dunbar_reason TEXT DEFAULT '',
+                affinity_score REAL DEFAULT 0,
                 traits TEXT NOT NULL DEFAULT '[]',
                 interests TEXT NOT NULL DEFAULT '[]',
                 communication_style TEXT DEFAULT '',
@@ -415,6 +452,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 PRIMARY KEY (user_id, chat_id)
             );
             CREATE INDEX IF NOT EXISTS idx_pgp_chat ON person_group_profiles(chat_id);
+            CREATE INDEX IF NOT EXISTS idx_pgp_chat_count ON person_group_profiles(chat_id, message_count DESC);
 
             -- 群组画像
             CREATE TABLE IF NOT EXISTS group_models (
@@ -453,6 +491,8 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_interactions_user_chat ON interactions(user_id, chat_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_interactions_chat_time ON interactions(chat_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_interactions_time ON interactions(created_at);
 
             -- 核心事实
             CREATE TABLE IF NOT EXISTS core_facts (
@@ -478,6 +518,8 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             );
             CREATE INDEX IF NOT EXISTS idx_facts_subject ON core_facts(subject);
             CREATE INDEX IF NOT EXISTS idx_facts_category ON core_facts(category);
+            CREATE INDEX IF NOT EXISTS idx_facts_subject_updated ON core_facts(subject, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_facts_updated ON core_facts(updated_at);
 
             -- 消息日志
             CREATE TABLE IF NOT EXISTS message_log (
@@ -497,6 +539,8 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             );
             CREATE INDEX IF NOT EXISTS idx_msglog_chat_time ON message_log(chat_id, timestamp);
             CREATE INDEX IF NOT EXISTS idx_msglog_user ON message_log(user_id, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_msglog_chat_user_time ON message_log(chat_id, user_id, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_msglog_time ON message_log(timestamp);
 
             -- Agent session digests / consciousness memory（永久落盘）
             CREATE TABLE IF NOT EXISTS session_digests (
@@ -519,6 +563,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             );
             CREATE INDEX IF NOT EXISTS idx_session_digests_created ON session_digests(created_at);
             CREATE INDEX IF NOT EXISTS idx_session_digests_source_chat ON session_digests(source_chat_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_session_digests_target_time ON session_digests(target_chat_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_session_digests_actor ON session_digests(actor_type, actor_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_session_digests_kind ON session_digests(kind, created_at);
         `);
@@ -565,6 +610,13 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN media_info TEXT`); } catch { /* 列已存在 */ }
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN access_control_blocked INTEGER NOT NULL DEFAULT 0`); } catch { /* 列已存在 */ }
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN access_control_released INTEGER NOT NULL DEFAULT 0`); } catch { /* 列已存在 */ }
+        try {
+            this.db.exec(`
+                CREATE INDEX IF NOT EXISTS idx_msglog_ac_pending
+                ON message_log(chat_id, timestamp)
+                WHERE access_control_blocked = 1 AND access_control_released = 0
+            `);
+        } catch { /* index */ }
 
         // Sticker 描述缓存表
         this.db.exec(`
@@ -672,14 +724,113 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     // ─── 写入方法 ───
 
     upsertTopic(pipelineTopicId: string, data: Partial<TopicNode>): string {
-        const existing = this.db
-            .prepare("SELECT id FROM topics WHERE pipeline_topic_id = ?")
-            .get(pipelineTopicId) as { id: string } | undefined;
+        return this.runInTransaction(() => {
+            const existing = this.db
+                .prepare("SELECT id FROM topics WHERE pipeline_topic_id = ?")
+                .get(pipelineTopicId) as { id: string } | undefined;
 
-        const ts = now();
+            const ts = now();
 
-        if (existing) {
-            // UPDATE — 只更新非 undefined 的字段（SafeUpdateBuilder 校验列名）
+            if (existing) {
+                // UPDATE — 只更新非 undefined 的字段（SafeUpdateBuilder 校验列名）
+                const builder = new SafeUpdateBuilder("topics");
+
+                if (data.chatId !== undefined) builder.set("chat_id", data.chatId);
+                if (data.label !== undefined) builder.set("label", data.label);
+                if (data.summary !== undefined) builder.set("summary", data.summary);
+                if (data.keyPoints !== undefined) builder.set("key_points", toJSON(data.keyPoints));
+                if (data.participants !== undefined) builder.set("participants", toJSON(data.participants));
+                if (data.keywords !== undefined) builder.set("keywords", toJSON(data.keywords));
+                if (data.messageRange !== undefined) {
+                    builder.set("message_ids", toJSON(data.messageRange.messageIds));
+                    builder.set("message_count", data.messageRange.count);
+                }
+                if (data.startedAt !== undefined) builder.set("started_at", data.startedAt);
+                if (data.endedAt !== undefined) builder.set("ended_at", data.endedAt);
+                if (data.sentiment !== undefined) builder.set("sentiment", data.sentiment);
+                if (data.relatedTopicIds !== undefined) builder.set("related_topic_ids", toJSON(data.relatedTopicIds));
+                if (data.associatedMemories !== undefined) builder.set("associated_memories", toJSON(data.associatedMemories));
+                if (data.callbackPotential !== undefined) builder.set("callback_potential", data.callbackPotential);
+                if (data.embedding !== undefined) builder.set("embedding", embeddingToBuffer(data.embedding));
+                builder.set("updated_at", ts);
+                builder.where("id", existing.id);
+
+                if (builder.hasSets) {
+                    const { sql, params } = builder.build();
+                    this.db.prepare(sql).run(...params);
+
+                    // 仅在 FTS 索引列变更时同步更新 FTS5
+                    if (data.label !== undefined || data.summary !== undefined || data.keywords !== undefined) {
+                        this.syncTopicFTS(existing.id);
+                    }
+
+                    // 同步 vec0 索引
+                    if (data.embedding !== undefined) {
+                        // chatId 可能不在 update data 中，从主表获取
+                        const chatIdForVec = data.chatId ?? (this.db.prepare(
+                            "SELECT chat_id FROM topics WHERE id = ?"
+                        ).pluck().get(existing.id) as string) ?? "";
+                        this.syncTopicVec(existing.id, chatIdForVec, data.embedding);
+                    }
+                }
+
+                log.debug("upsertTopic: UPDATE", { id: existing.id, pipelineTopicId });
+                return existing.id;
+            } else {
+                // INSERT
+                const id = randomUUID();
+                this.db.prepare(`
+                    INSERT INTO topics (
+                        id, pipeline_topic_id, chat_id, label, summary, key_points, participants,
+                        keywords, message_ids, message_count,
+                        started_at, ended_at, sentiment, related_topic_ids,
+                        associated_memories, callback_potential,
+                        embedding,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `).run(
+                    id,
+                    pipelineTopicId,
+                    data.chatId ?? "",
+                    data.label ?? "",
+                    data.summary ?? "",
+                    toJSON(data.keyPoints),
+                    toJSON(data.participants),
+                    toJSON(data.keywords),
+                    toJSON(data.messageRange?.messageIds),
+                    data.messageRange?.count ?? 0,
+                    data.startedAt ?? ts,
+                    data.endedAt ?? null,
+                    data.sentiment ?? "neutral",
+                    toJSON(data.relatedTopicIds),
+                    toJSON(data.associatedMemories),
+                    data.callbackPotential ?? 0,
+                    data.embedding ? embeddingToBuffer(data.embedding) : null,
+                    ts,
+                    ts,
+                );
+
+                // 插入 FTS5
+                this.syncTopicFTS(id);
+
+                // 同步 vec0 索引
+                if (data.embedding) {
+                    this.syncTopicVec(id, data.chatId ?? "", data.embedding);
+                }
+
+                log.debug("upsertTopic: INSERT", { id, pipelineTopicId });
+                return id;
+            }
+        });
+    }
+
+    /**
+     * 按 SQLite id 更新话题节点（Reflection 等内部调用者使用）。
+     * 与 upsertTopic 的 UPDATE 分支逻辑一致，但按 id 查找而非 pipeline_topic_id。
+     */
+    updateTopicById(id: string, data: Partial<TopicNode>): void {
+        this.runInTransaction(() => {
+            const ts = now();
             const builder = new SafeUpdateBuilder("topics");
 
             if (data.chatId !== undefined) builder.set("chat_id", data.chatId);
@@ -700,117 +851,26 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             if (data.callbackPotential !== undefined) builder.set("callback_potential", data.callbackPotential);
             if (data.embedding !== undefined) builder.set("embedding", embeddingToBuffer(data.embedding));
             builder.set("updated_at", ts);
-            builder.where("id", existing.id);
+            builder.where("id", id);
 
             if (builder.hasSets) {
                 const { sql, params } = builder.build();
                 this.db.prepare(sql).run(...params);
 
-                // 同步更新 FTS5
-                this.syncTopicFTS(existing.id);
+                if (data.label !== undefined || data.summary !== undefined || data.keywords !== undefined) {
+                    this.syncTopicFTS(id);
+                }
 
-                // 同步 vec0 索引
                 if (data.embedding !== undefined) {
-                    // chatId 可能不在 update data 中，从主表获取
                     const chatIdForVec = data.chatId ?? (this.db.prepare(
                         "SELECT chat_id FROM topics WHERE id = ?"
-                    ).pluck().get(existing.id) as string) ?? "";
-                    this.syncTopicVec(existing.id, chatIdForVec, data.embedding);
+                    ).pluck().get(id) as string) ?? "";
+                    this.syncTopicVec(id, chatIdForVec, data.embedding);
                 }
             }
 
-            log.debug("upsertTopic: UPDATE", { id: existing.id, pipelineTopicId });
-            return existing.id;
-        } else {
-            // INSERT
-            const id = randomUUID();
-            this.db.prepare(`
-                INSERT INTO topics (
-                    id, pipeline_topic_id, chat_id, label, summary, key_points, participants,
-                    keywords, message_ids, message_count,
-                    started_at, ended_at, sentiment, related_topic_ids,
-                    associated_memories, callback_potential,
-                    embedding,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
-                id,
-                pipelineTopicId,
-                data.chatId ?? "",
-                data.label ?? "",
-                data.summary ?? "",
-                toJSON(data.keyPoints),
-                toJSON(data.participants),
-                toJSON(data.keywords),
-                toJSON(data.messageRange?.messageIds),
-                data.messageRange?.count ?? 0,
-                data.startedAt ?? ts,
-                data.endedAt ?? null,
-                data.sentiment ?? "neutral",
-                toJSON(data.relatedTopicIds),
-                toJSON(data.associatedMemories),
-                data.callbackPotential ?? 0,
-                data.embedding ? embeddingToBuffer(data.embedding) : null,
-                ts,
-                ts,
-            );
-
-            // 插入 FTS5
-            this.syncTopicFTS(id);
-
-            // 同步 vec0 索引
-            if (data.embedding) {
-                this.syncTopicVec(id, data.chatId ?? "", data.embedding);
-            }
-
-            log.debug("upsertTopic: INSERT", { id, pipelineTopicId });
-            return id;
-        }
-    }
-
-    /**
-     * 按 SQLite id 更新话题节点（Reflection 等内部调用者使用）。
-     * 与 upsertTopic 的 UPDATE 分支逻辑一致，但按 id 查找而非 pipeline_topic_id。
-     */
-    updateTopicById(id: string, data: Partial<TopicNode>): void {
-        const ts = now();
-        const builder = new SafeUpdateBuilder("topics");
-
-        if (data.chatId !== undefined) builder.set("chat_id", data.chatId);
-        if (data.label !== undefined) builder.set("label", data.label);
-        if (data.summary !== undefined) builder.set("summary", data.summary);
-        if (data.keyPoints !== undefined) builder.set("key_points", toJSON(data.keyPoints));
-        if (data.participants !== undefined) builder.set("participants", toJSON(data.participants));
-        if (data.keywords !== undefined) builder.set("keywords", toJSON(data.keywords));
-        if (data.messageRange !== undefined) {
-            builder.set("message_ids", toJSON(data.messageRange.messageIds));
-            builder.set("message_count", data.messageRange.count);
-        }
-        if (data.startedAt !== undefined) builder.set("started_at", data.startedAt);
-        if (data.endedAt !== undefined) builder.set("ended_at", data.endedAt);
-        if (data.sentiment !== undefined) builder.set("sentiment", data.sentiment);
-        if (data.relatedTopicIds !== undefined) builder.set("related_topic_ids", toJSON(data.relatedTopicIds));
-        if (data.associatedMemories !== undefined) builder.set("associated_memories", toJSON(data.associatedMemories));
-        if (data.callbackPotential !== undefined) builder.set("callback_potential", data.callbackPotential);
-        if (data.embedding !== undefined) builder.set("embedding", embeddingToBuffer(data.embedding));
-        builder.set("updated_at", ts);
-        builder.where("id", id);
-
-        if (builder.hasSets) {
-            const { sql, params } = builder.build();
-            this.db.prepare(sql).run(...params);
-
-            this.syncTopicFTS(id);
-
-            if (data.embedding !== undefined) {
-                const chatIdForVec = data.chatId ?? (this.db.prepare(
-                    "SELECT chat_id FROM topics WHERE id = ?"
-                ).pluck().get(id) as string) ?? "";
-                this.syncTopicVec(id, chatIdForVec, data.embedding);
-            }
-        }
-
-        log.debug("updateTopicById", { id });
+            log.debug("updateTopicById", { id });
+        });
     }
 
     /** 同步 topics_fts 与 topics 表中某行的数据（独立 FTS5 模式） */
@@ -860,14 +920,32 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         }
     }
 
+    /** 同步 session_digest embedding 到 vec0 虚拟表 */
+    private syncSessionDigestVec(digestId: string, embedding: Float32Array | Buffer): void {
+        if (!this.sqliteVecAvailable) return;
+        try {
+            const buf = Buffer.isBuffer(embedding) ? embedding : embeddingToBuffer(embedding);
+            // vec0 不支持 INSERT OR REPLACE，需先删后插
+            this.db.prepare("DELETE FROM session_digests_vec WHERE digest_id = ?").run(digestId);
+            this.db.prepare(
+                "INSERT INTO session_digests_vec(digest_id, embedding) VALUES (?, ?)"
+            ).run(digestId, buf);
+            log.debug("syncSessionDigestVec", { digestId });
+        } catch (err) {
+            log.warn("syncSessionDigestVec 失败", { digestId, error: String(err) });
+        }
+    }
+
     /**
      * 为已存在的 fact 补写 embedding（更新 core_facts.embedding 列 + 同步 vec0）。
      * 供「异步写入」（reflection 存完事实后台补向量）与 backfill 使用——存储与算向量解耦，不阻塞写入路径。
      */
     setFactEmbedding(factId: string, embedding: Float32Array): void {
         try {
-            this.db.prepare("UPDATE core_facts SET embedding = ? WHERE id = ?").run(embeddingToBuffer(embedding), factId);
-            this.syncFactVec(factId, embedding);
+            this.runInTransaction(() => {
+                this.db.prepare("UPDATE core_facts SET embedding = ? WHERE id = ?").run(embeddingToBuffer(embedding), factId);
+                this.syncFactVec(factId, embedding);
+            });
         } catch (err) {
             log.warn("setFactEmbedding 失败", { factId, error: String(err) });
         }
@@ -876,19 +954,33 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     /** 为已存在的 topic 补写 embedding（更新 topics.embedding 列 + 同步 vec0）。 */
     setTopicEmbedding(topicId: string, chatId: string, embedding: Float32Array): void {
         try {
-            this.db.prepare("UPDATE topics SET embedding = ? WHERE id = ?").run(embeddingToBuffer(embedding), topicId);
-            this.syncTopicVec(topicId, chatId, embedding);
+            this.runInTransaction(() => {
+                this.db.prepare("UPDATE topics SET embedding = ? WHERE id = ?").run(embeddingToBuffer(embedding), topicId);
+                this.syncTopicVec(topicId, chatId, embedding);
+            });
         } catch (err) {
             log.warn("setTopicEmbedding 失败", { topicId, error: String(err) });
         }
     }
 
+    /** 为已存在的 session_digest 补写 embedding（更新 session_digests.embedding 列 + 同步 vec0）。 */
+    setSessionDigestEmbedding(digestId: string, embedding: Float32Array): void {
+        try {
+            this.runInTransaction(() => {
+                this.db.prepare("UPDATE session_digests SET embedding = ? WHERE id = ?").run(embeddingToBuffer(embedding), digestId);
+                this.syncSessionDigestVec(digestId, embedding);
+            });
+        } catch (err) {
+            log.warn("setSessionDigestEmbedding 失败", { digestId, error: String(err) });
+        }
+    }
+
     /**
-     * 运维：为所有缺向量的 fact / topic 批量补 embedding。
+     * 运维：为所有缺向量的 fact / topic / session_digest 批量补 embedding。
      * 开启 embedding（embedding.enabled=true）后，对存量数据跑一次（cli memory backfill-embeddings）。
      * 未启用 embedding（无 embeddingConfig）时返回 0。分批；单批失败不致命。
      */
-    async backfillEmbeddings(opts?: { batchSize?: number }): Promise<{ facts: number; topics: number }> {
+    async backfillEmbeddings(opts?: { batchSize?: number }): Promise<{ facts: number; topics: number; sessionDigests?: number }> {
         const cfg = this.embeddingConfig;
         if (!cfg) {
             log.warn("backfillEmbeddings: 未启用 embedding（无 embeddingConfig），跳过");
@@ -904,7 +996,14 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             const chunk = factRows.slice(i, i + BATCH);
             try {
                 const embs = await embed(chunk.map(r => `${r.subject}: ${r.content}`), cfg);
-                chunk.forEach((r, j) => { if (embs[j]) { this.setFactEmbedding(r.id, embs[j]); factDone++; } });
+                this.runInTransaction(() => {
+                    chunk.forEach((r, j) => {
+                        if (embs[j]) {
+                            this.setFactEmbedding(r.id, embs[j]);
+                            factDone++;
+                        }
+                    });
+                });
             } catch (err) {
                 log.warn("backfillEmbeddings facts 批失败", { error: String(err) });
             }
@@ -918,29 +1017,60 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             const chunk = topicRows.slice(i, i + BATCH);
             try {
                 const embs = await embed(chunk.map(r => `${r.label} ${r.summary}`.trim()), cfg);
-                chunk.forEach((r, j) => { if (embs[j]) { this.setTopicEmbedding(r.id, r.chat_id, embs[j]); topicDone++; } });
+                this.runInTransaction(() => {
+                    chunk.forEach((r, j) => {
+                        if (embs[j]) {
+                            this.setTopicEmbedding(r.id, r.chat_id, embs[j]);
+                            topicDone++;
+                        }
+                    });
+                });
             } catch (err) {
                 log.warn("backfillEmbeddings topics 批失败", { error: String(err) });
             }
         }
 
-        log.info("backfillEmbeddings 完成", { facts: factDone, topics: topicDone });
-        return { facts: factDone, topics: topicDone };
+        const digestRows = this.db.prepare(
+            "SELECT id, content FROM session_digests WHERE embedding IS NULL AND content != ''"
+        ).all() as Array<{ id: string; content: string }>;
+        let digestDone = 0;
+        for (let i = 0; i < digestRows.length; i += BATCH) {
+            const chunk = digestRows.slice(i, i + BATCH);
+            try {
+                const embs = await embed(chunk.map(r => r.content), cfg);
+                this.runInTransaction(() => {
+                    chunk.forEach((r, j) => {
+                        if (embs[j]) {
+                            this.setSessionDigestEmbedding(r.id, embs[j]);
+                            digestDone++;
+                        }
+                    });
+                });
+            } catch (err) {
+                log.warn("backfillEmbeddings session_digests 批失败", { error: String(err) });
+            }
+        }
+
+        log.info("backfillEmbeddings 完成", { facts: factDone, topics: topicDone, sessionDigests: digestDone });
+        return digestDone > 0
+            ? { facts: factDone, topics: topicDone, sessionDigests: digestDone }
+            : { facts: factDone, topics: topicDone };
     }
 
     /**
      * 从主表 embedding BLOB 批量重建 vec0 虚拟表索引
      * 用于：首次启用 sqlite-vec / vec0 表损坏后重建
      */
-    rebuildVecIndex(): { topics: number; facts: number } {
+    rebuildVecIndex(): { topics: number; facts: number; sessionDigests: number } {
         if (!this.sqliteVecAvailable) {
             log.warn("rebuildVecIndex: sqlite-vec 不可用，跳过");
-            return { topics: 0, facts: 0 };
+            return { topics: 0, facts: 0, sessionDigests: 0 };
         }
 
         // 清空 vec0 表
         this.db.exec("DELETE FROM topics_vec");
         this.db.exec("DELETE FROM facts_vec");
+        this.db.exec("DELETE FROM session_digests_vec");
 
         // 批量填充 topics
         const topicRows = this.db.prepare(
@@ -972,8 +1102,27 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         });
         factBatch(factRows);
 
-        log.info("rebuildVecIndex 完成", { topics: topicRows.length, facts: factRows.length });
-        return { topics: topicRows.length, facts: factRows.length };
+        // 批量填充 session_digests
+        const digestRows = this.db.prepare(
+            "SELECT id, embedding FROM session_digests WHERE embedding IS NOT NULL"
+        ).all() as Array<{ id: string; embedding: Buffer }>;
+
+        const insertDigest = this.db.prepare(
+            "INSERT INTO session_digests_vec(digest_id, embedding) VALUES (?, ?)"
+        );
+        const digestBatch = this.db.transaction((rows: typeof digestRows) => {
+            for (const row of rows) {
+                insertDigest.run(row.id, row.embedding);
+            }
+        });
+        digestBatch(digestRows);
+
+        log.info("rebuildVecIndex 完成", {
+            topics: topicRows.length,
+            facts: factRows.length,
+            sessionDigests: digestRows.length,
+        });
+        return { topics: topicRows.length, facts: factRows.length, sessionDigests: digestRows.length };
     }
 
     finalizeTopic(pipelineTopicId: string): void {
@@ -1030,52 +1179,54 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         confidence?: number,
         provenance?: CoreFactProvenance,
     ): string {
-        const id = randomUUID();
-        const ts = now();
-        const conf = confidence ?? 1.0;
-        this.db.prepare(`
-            INSERT INTO core_facts (
-                id, subject, content, category, confidence, source,
-                source_chat_id, source_chat_title, source_topic_id, source_topic_label,
-                source_message_ids, source_interaction_ids, observed_at, visibility, sensitivity,
-                embedding, created_at, updated_at, expires_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-            id, subject, content, category, conf, source ?? null,
-            provenance?.sourceChatId ?? null,
-            provenance?.sourceChatTitle ?? null,
-            provenance?.sourceTopicId ?? null,
-            provenance?.sourceTopicLabel ?? null,
-            toJSON(provenance?.sourceMessageIds ?? []),
-            toJSON(provenance?.sourceInteractionIds ?? []),
-            provenance?.observedAt ?? ts,
-            provenance?.visibility ?? "contextual",
-            provenance?.sensitivity ?? "low",
-            embedding ? embeddingToBuffer(embedding) : null,
-            ts, ts, expiresAt ?? null,
-        );
+        return this.runInTransaction(() => {
+            const id = randomUUID();
+            const ts = now();
+            const conf = confidence ?? 1.0;
+            this.db.prepare(`
+                INSERT INTO core_facts (
+                    id, subject, content, category, confidence, source,
+                    source_chat_id, source_chat_title, source_topic_id, source_topic_label,
+                    source_message_ids, source_interaction_ids, observed_at, visibility, sensitivity,
+                    embedding, created_at, updated_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+                id, subject, content, category, conf, source ?? null,
+                provenance?.sourceChatId ?? null,
+                provenance?.sourceChatTitle ?? null,
+                provenance?.sourceTopicId ?? null,
+                provenance?.sourceTopicLabel ?? null,
+                toJSON(provenance?.sourceMessageIds ?? []),
+                toJSON(provenance?.sourceInteractionIds ?? []),
+                provenance?.observedAt ?? ts,
+                provenance?.visibility ?? "contextual",
+                provenance?.sensitivity ?? "low",
+                embedding ? embeddingToBuffer(embedding) : null,
+                ts, ts, expiresAt ?? null,
+            );
 
-        // 同步 FTS5
-        try {
-            const row = this.db.prepare("SELECT rowid FROM core_facts WHERE id = ?").get(id) as { rowid: number } | undefined;
-            if (row) {
-                this.db.prepare(
-                    "INSERT INTO core_facts_fts(rowid, content, subject) VALUES (?, ?, ?)"
-                ).run(row.rowid, content, subject);
+            // 同步 FTS5
+            try {
+                const row = this.db.prepare("SELECT rowid FROM core_facts WHERE id = ?").get(id) as { rowid: number } | undefined;
+                if (row) {
+                    this.db.prepare(
+                        "INSERT INTO core_facts_fts(rowid, content, subject) VALUES (?, ?, ?)"
+                    ).run(row.rowid, content, subject);
+                }
+            } catch (err) {
+                log.warn("storeFact FTS sync 失败", { id, error: String(err) });
             }
-        } catch (err) {
-            log.warn("storeFact FTS sync 失败", { id, error: String(err) });
-        }
 
-        // 同步 vec0 索引
-        if (embedding) {
-            this.syncFactVec(id, embedding);
-        }
+            // 同步 vec0 索引
+            if (embedding) {
+                this.syncFactVec(id, embedding);
+            }
 
-        log.debug("storeFact", { id, subject, category, hasEmbedding: !!embedding });
+            log.debug("storeFact", { id, subject, category, hasEmbedding: !!embedding });
 
-        return id;
+            return id;
+        });
     }
 
     upsertPersonIdentity(userId: string, data: Partial<PersonIdentity>): void {
@@ -1098,11 +1249,12 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             log.debug("upsertPersonIdentity: UPDATE", { userId });
         } else {
             this.db.prepare(`
-                INSERT INTO person_identities (user_id, display_name, aliases, total_message_count, last_seen_at, first_seen_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO person_identities (user_id, display_name, username, aliases, total_message_count, last_seen_at, first_seen_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
                 userId,
                 data.displayName ?? "",
+                data.username ?? null,
                 toJSON(data.aliases),
                 data.totalMessageCount ?? 0,
                 data.lastSeenAt ?? ts,
@@ -1192,14 +1344,15 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         } else {
             this.db.prepare(`
                 INSERT INTO person_group_profiles (
-                    user_id, chat_id, dunbar_tier, dunbar_reason, traits, interests,
+                    user_id, chat_id, dunbar_tier, dunbar_reason, affinity_score, traits, interests,
                     communication_style, relation_to_agent, recent_episodes, merged_memory,
                     message_count, last_seen_at, active_hours, first_seen_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
                 userId, chatId,
                 data.dunbarTier ?? 4,
                 data.dunbarReason ?? "",
+                data.affinityScore ?? 0,
                 toJSON(data.traits),
                 toJSON(data.interests),
                 data.communicationStyle ?? "",
@@ -1519,6 +1672,27 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         limit: number = 10,
         chatId?: string,
     ): Array<TopicNode & { similarity: number }> {
+        if (limit <= 0) return [];
+
+        const hydrateTopics = (scoredIds: Array<{ id: string; similarity: number }>): Array<TopicNode & { similarity: number }> => {
+            if (scoredIds.length === 0) return [];
+            const placeholders = scoredIds.map(() => "?").join(", ");
+            const rows = this.db.prepare(
+                `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE id IN (${placeholders})`
+            ).all(...scoredIds.map(s => s.id)) as Record<string, unknown>[];
+            const byId = new Map<string, TopicNode>();
+            for (const row of rows) {
+                const node = this.rowToTopicNode(row);
+                byId.set(node.id, node);
+            }
+            const out: Array<TopicNode & { similarity: number }> = [];
+            for (const item of scoredIds) {
+                const node = byId.get(item.id);
+                if (node) out.push({ ...node, similarity: item.similarity });
+            }
+            return out;
+        };
+
         // ── vec0 快路径 ──
         if (this.sqliteVecAvailable) {
             try {
@@ -1537,18 +1711,13 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
                 if (vecRows.length === 0) return [];
 
-                // 用 topic_id 查主表获取完整数据
-                const result: Array<TopicNode & { similarity: number }> = [];
-                for (const vr of vecRows) {
-                    const row = this.db.prepare("SELECT * FROM topics WHERE id = ?").get(vr.topic_id) as Record<string, unknown> | undefined;
-                    if (row) {
-                        result.push({
-                            ...this.rowToTopicNode(row),
-                            // vec0 默认 L2 距离：1/(1+d) 映射到 (0, 1]
-                            similarity: 1 / (1 + vr.distance),
-                        });
-                    }
-                }
+                const result = hydrateTopics(
+                    vecRows.map(vr => ({
+                        id: vr.topic_id,
+                        // vec0 默认 L2 距离：1/(1+d) 映射到 (0, 1]
+                        similarity: 1 / (1 + vr.distance),
+                    }))
+                );
 
                 log.debug("vectorSearchTopics[vec0]: 返回", {
                     returned: result.length,
@@ -1561,29 +1730,26 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             }
         }
 
-        // ── 纯 JS fallback ──
+        // ── 纯 JS fallback（仅读 id + embedding，按 top-K 批量回表） ──
         const selectBuilder = new SafeSelectBuilder("topics")
-            .from("SELECT * FROM topics")
+            .from("SELECT id, embedding FROM topics")
             .where("embedding IS NOT NULL");
         if (chatId) selectBuilder.whereEq("chat_id", chatId);
         const { sql, params } = selectBuilder.build();
 
-        const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
+        const rows = this.db.prepare(sql).all(...params) as Array<{ id: string; embedding: Buffer }>;
         log.debug("vectorSearchTopics[JS]: 候选数", { count: rows.length, chatId });
 
         if (rows.length === 0) return [];
 
         const simFn = getSimilarityFn(this.embeddingConfig?.similarityMetric ?? "cosine");
-        const scored = rows.map(row => {
-            const emb = bufferToEmbedding(row.embedding as Buffer);
-            return {
-                ...this.rowToTopicNode(row),
-                similarity: simFn(queryEmbedding, emb),
-            };
-        });
+        const scored = rows.map(row => ({
+            id: row.id,
+            similarity: simFn(queryEmbedding, bufferToEmbedding(row.embedding)),
+        }));
 
         scored.sort((a, b) => b.similarity - a.similarity);
-        const result = scored.slice(0, limit);
+        const result = hydrateTopics(scored.slice(0, limit));
         log.debug("vectorSearchTopics[JS]: top-K", {
             limit,
             returned: result.length,
@@ -1601,38 +1767,73 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         limit: number = 10,
         categories?: FactCategory[],
     ): Array<{ id: string; content: string; category: FactCategory; subject: string; confidence: number; similarity: number; visibility?: "private" | "contextual" | "public"; sourceChatId?: string | null }> {
+        if (limit <= 0) return [];
+
+        type FactVecResult = {
+            id: string;
+            content: string;
+            category: FactCategory;
+            subject: string;
+            confidence: number;
+            similarity: number;
+            visibility?: "private" | "contextual" | "public";
+            sourceChatId?: string | null;
+        };
+
+        const hydrateFacts = (scoredIds: Array<{ id: string; similarity: number }>, maxItems: number): FactVecResult[] => {
+            if (scoredIds.length === 0) return [];
+            const placeholders = scoredIds.map(() => "?").join(", ");
+            const rows = this.db.prepare(
+                `SELECT id, content, category, subject, confidence, visibility, source_chat_id
+                 FROM core_facts
+                 WHERE id IN (${placeholders}) AND (expires_at IS NULL OR expires_at > datetime('now'))`
+            ).all(...scoredIds.map(s => s.id)) as Record<string, unknown>[];
+            const byId = new Map<string, Record<string, unknown>>();
+            for (const row of rows) {
+                byId.set(row.id as string, row);
+            }
+            const out: FactVecResult[] = [];
+            for (const item of scoredIds) {
+                const row = byId.get(item.id);
+                if (!row) continue;
+                out.push({
+                    id: row.id as string,
+                    content: row.content as string,
+                    category: row.category as FactCategory,
+                    subject: row.subject as string,
+                    confidence: row.confidence as number,
+                    similarity: item.similarity,
+                    visibility: (row.visibility as "private" | "contextual" | "public") ?? undefined,
+                    sourceChatId: (row.source_chat_id as string | null) ?? null,
+                });
+                if (out.length >= maxItems) break;
+            }
+            return out;
+        };
+
         // ── vec0 快路径 ──
         if (this.sqliteVecAvailable && !categories?.length) {
             // vec0 不支持 category 过滤（非 partition key），仅在无 category 过滤时使用
             try {
+                // 过采样：防止已过期的 fact 占满 k 个位置导致有效结果不足
+                const fetchK = Math.max(limit * 2, limit + 10);
                 const sql = `SELECT fact_id, distance FROM facts_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance`;
                 const vecRows = this.db.prepare(sql).all(
-                    embeddingToBuffer(queryEmbedding), limit
+                    embeddingToBuffer(queryEmbedding), fetchK
                 ) as Array<{ fact_id: string; distance: number }>;
 
-                log.debug("vectorSearchFacts[vec0]: KNN 查询", { count: vecRows.length, limit });
+                log.debug("vectorSearchFacts[vec0]: KNN 查询", { count: vecRows.length, limit, fetchK });
 
                 if (vecRows.length === 0) return [];
 
-                const result: Array<{ id: string; content: string; category: FactCategory; subject: string; confidence: number; similarity: number; visibility?: "private" | "contextual" | "public"; sourceChatId?: string | null }> = [];
-                for (const vr of vecRows) {
-                    const row = this.db.prepare(
-                        "SELECT * FROM core_facts WHERE id = ? AND (expires_at IS NULL OR expires_at > datetime('now'))"
-                    ).get(vr.fact_id) as Record<string, unknown> | undefined;
-                    if (row) {
-                        result.push({
-                            id: row.id as string,
-                            content: row.content as string,
-                            category: row.category as FactCategory,
-                            subject: row.subject as string,
-                            confidence: row.confidence as number,
-                            // vec0 默认 L2 距离
-                            similarity: 1 / (1 + vr.distance),
-                            visibility: (row.visibility as "private" | "contextual" | "public") ?? undefined,
-                            sourceChatId: (row.source_chat_id as string | null) ?? null,
-                        });
-                    }
-                }
+                const result = hydrateFacts(
+                    vecRows.map(vr => ({
+                        id: vr.fact_id,
+                        // vec0 默认 L2 距离
+                        similarity: 1 / (1 + vr.distance),
+                    })),
+                    limit,
+                );
 
                 log.debug("vectorSearchFacts[vec0]: 返回", {
                     returned: result.length,
@@ -1644,9 +1845,9 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             }
         }
 
-        // ── 纯 JS fallback ──
+        // ── 纯 JS fallback（仅读 id + embedding，按 top-K 批量回表） ──
         const selectBuilder = new SafeSelectBuilder("core_facts")
-            .from("SELECT * FROM core_facts")
+            .from("SELECT id, embedding FROM core_facts")
             .where("embedding IS NOT NULL")
             .where("(expires_at IS NULL OR expires_at > datetime('now'))");
         if (categories?.length) {
@@ -1654,28 +1855,19 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         }
         const { sql, params } = selectBuilder.build();
 
-        const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
+        const rows = this.db.prepare(sql).all(...params) as Array<{ id: string; embedding: Buffer }>;
         log.debug("vectorSearchFacts[JS]: 候选数", { count: rows.length });
 
         if (rows.length === 0) return [];
 
         const simFn = getSimilarityFn(this.embeddingConfig?.similarityMetric ?? "cosine");
-        const scored = rows.map(row => {
-            const emb = bufferToEmbedding(row.embedding as Buffer);
-            return {
-                id: row.id as string,
-                content: row.content as string,
-                category: row.category as FactCategory,
-                subject: row.subject as string,
-                confidence: row.confidence as number,
-                similarity: simFn(queryEmbedding, emb),
-                visibility: (row.visibility as "private" | "contextual" | "public") ?? undefined,
-                sourceChatId: (row.source_chat_id as string | null) ?? null,
-            };
-        });
+        const scored = rows.map(row => ({
+            id: row.id,
+            similarity: simFn(queryEmbedding, bufferToEmbedding(row.embedding)),
+        }));
 
         scored.sort((a, b) => b.similarity - a.similarity);
-        const result = scored.slice(0, limit);
+        const result = hydrateFacts(scored.slice(0, limit), limit);
         log.debug("vectorSearchFacts[JS]: top-K", {
             limit,
             returned: result.length,
@@ -1706,82 +1898,96 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const metadata = entry.metadata ?? {};
         const embeddingBuffer = entry.embedding ? embeddingToBuffer(entry.embedding) : null;
 
-        const result = this.db.prepare(`
-            INSERT OR IGNORE INTO session_digests (
-                id, created_at, kind, actor_type, actor_id, source_chat_id, source_chat_title,
-                target_chat_id, task_id, run_id, content, tags, importance, visibility, metadata, embedding
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-            id,
-            createdAt,
-            kind,
-            actorType,
-            actorId,
-            sourceChatId,
-            sourceChatTitle,
-            targetChatId,
-            taskId,
-            runId,
-            content,
-            toJSON(tags),
-            importance,
-            visibility,
-            JSON.stringify(metadata),
-            embeddingBuffer,
-        );
+        const inserted = this.runInTransaction(() => {
+            const result = this.db.prepare(`
+                INSERT OR IGNORE INTO session_digests (
+                    id, created_at, kind, actor_type, actor_id, source_chat_id, source_chat_title,
+                    target_chat_id, task_id, run_id, content, tags, importance, visibility, metadata, embedding
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+                id,
+                createdAt,
+                kind,
+                actorType,
+                actorId,
+                sourceChatId,
+                sourceChatTitle,
+                targetChatId,
+                taskId,
+                runId,
+                content,
+                toJSON(tags),
+                importance,
+                visibility,
+                JSON.stringify(metadata),
+                embeddingBuffer,
+            );
 
-        if (result.changes > 0) {
-            this.upsertSessionDigestFts(id, content, tags, actorId, sourceChatTitle);
-            if (embeddingBuffer && this.sqliteVecAvailable) {
-                try {
-                    this.db.prepare(
-                        "INSERT OR REPLACE INTO session_digests_vec (digest_id, embedding) VALUES (?, ?)"
-                    ).run(id, embeddingBuffer);
-                } catch (err) {
-                    log.debug("session_digests_vec 写入失败", { id, error: String(err) });
+            if (result.changes > 0) {
+                this.insertSessionDigestFts(id, content, tags, actorId, sourceChatTitle);
+                if (embeddingBuffer) {
+                    this.syncSessionDigestVec(id, embeddingBuffer);
                 }
             }
-        }
+            return result.changes > 0;
+        });
 
-        return this.getSessionDigestById(id) ?? {
+        const actorIdOut = actorId ?? undefined;
+        const constructed: SessionDigestEntry = {
             id,
-            content,
             createdAt,
             kind,
             actorType,
-            actorId: actorId ?? undefined,
+            actorId: actorIdOut,
             sourceChatId,
             sourceChatTitle,
             targetChatId,
             taskId,
             runId,
+            content,
             tags,
             importance,
             visibility,
             metadata,
+            source: {
+                actorType,
+                ...(actorIdOut ? { actorId: actorIdOut } : {}),
+                ...(sourceChatId ? { chatId: sourceChatId } : {}),
+                ...(sourceChatTitle ? { chatTitle: sourceChatTitle } : {}),
+                ...(taskId ? { taskId } : {}),
+                ...(runId ? { runId } : {}),
+            },
         };
+
+        if (inserted) {
+            return constructed;
+        }
+        return this.getSessionDigestById(id) ?? constructed;
     }
 
     migrateLegacySessionDigests(entries: Array<{ createdAt: string; content: string }>): number {
-        let migrated = 0;
-        for (const entry of entries) {
-            const content = String(entry.content ?? "").trim();
-            const createdAt = String(entry.createdAt ?? "").trim();
-            if (!content || !createdAt) continue;
-            const id = legacySessionDigestId(createdAt, content);
-            const before = this.getSessionDigestById(id);
-            if (before) continue;
-            this.appendSessionDigest({
-                id,
-                createdAt,
-                content,
-                kind: "legacy",
-                actorType: "system",
-                tags: ["legacy"],
-                metadata: { migratedFrom: "global-state.sessionDigests" },
-            });
-            migrated++;
-        }
+        const migrated = this.runInTransaction(() => {
+            let count = 0;
+            const existsStmt = this.db.prepare("SELECT 1 FROM session_digests WHERE id = ? LIMIT 1");
+            for (const entry of entries) {
+                const content = String(entry.content ?? "").trim();
+                const createdAt = String(entry.createdAt ?? "").trim();
+                if (!content || !createdAt) continue;
+                const id = legacySessionDigestId(createdAt, content);
+                if (existsStmt.get(id)) continue;
+                this.appendSessionDigest({
+                    id,
+                    createdAt,
+                    content,
+                    kind: "legacy",
+                    actorType: "system",
+                    tags: ["legacy"],
+                    metadata: { migratedFrom: "global-state.sessionDigests" },
+                });
+                count++;
+            }
+            return count;
+        });
         if (migrated > 0) log.info("legacy session digests migrated", { migrated });
         return migrated;
     }
@@ -1870,26 +2076,51 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         queryEmbedding: Float32Array,
         limit: number = 10,
     ): Array<SessionDigestEntry & { similarity: number }> {
+        if (limit <= 0) return [];
+
+        const hydrateDigests = (scoredIds: Array<{ id: string; similarity: number }>): Array<SessionDigestEntry & { similarity: number }> => {
+            if (scoredIds.length === 0) return [];
+            const placeholders = scoredIds.map(() => "?").join(", ");
+            const rows = this.db.prepare(
+                `SELECT ${SESSION_DIGEST_COLUMNS_NO_EMBEDDING} FROM session_digests WHERE id IN (${placeholders})`
+            ).all(...scoredIds.map(s => s.id)) as Record<string, unknown>[];
+            const byId = new Map<string, SessionDigestEntry>();
+            for (const row of rows) {
+                const digest = this.rowToSessionDigest(row);
+                if (digest.id) byId.set(digest.id, digest);
+            }
+            const out: Array<SessionDigestEntry & { similarity: number }> = [];
+            for (const item of scoredIds) {
+                const digest = byId.get(item.id);
+                if (digest) out.push({ ...digest, similarity: item.similarity });
+            }
+            return out;
+        };
+
         if (this.sqliteVecAvailable) {
             try {
                 const rows = this.db.prepare(
                     `SELECT digest_id, distance FROM session_digests_vec WHERE embedding MATCH ? AND k = ? ORDER BY distance`
                 ).all(embeddingToBuffer(queryEmbedding), limit) as Array<{ digest_id: string; distance: number }>;
-                return rows.flatMap((row) => {
-                    const digest = this.getSessionDigestById(row.digest_id);
-                    return digest ? [{ ...digest, similarity: 1 / (1 + row.distance) }] : [];
-                });
+                return hydrateDigests(
+                    rows.map(row => ({ id: row.digest_id, similarity: 1 / (1 + row.distance) }))
+                );
             } catch (err) {
                 log.warn("vectorSearchSessionDigests[vec0] 查询失败，fallback 纯 JS", { error: String(err) });
             }
         }
 
-        const rows = this.db.prepare("SELECT * FROM session_digests WHERE embedding IS NOT NULL").all() as Record<string, unknown>[];
+        const rows = this.db.prepare("SELECT id, embedding FROM session_digests WHERE embedding IS NOT NULL").all() as Array<{ id: string; embedding: Buffer }>;
+        if (rows.length === 0) return [];
         const simFn = getSimilarityFn(this.embeddingConfig?.similarityMetric ?? "cosine");
-        return rows.map((row) => ({
-            ...this.rowToSessionDigest(row),
-            similarity: simFn(queryEmbedding, bufferToEmbedding(row.embedding as Buffer)),
-        })).sort((a, b) => b.similarity - a.similarity).slice(0, limit);
+        const scored = rows
+            .map(row => ({
+                id: row.id,
+                similarity: simFn(queryEmbedding, bufferToEmbedding(row.embedding)),
+            }))
+            .sort((a, b) => b.similarity - a.similarity)
+            .slice(0, limit);
+        return hydrateDigests(scored);
     }
 
     // ─── 检索方法 ───
@@ -1902,16 +2133,23 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const maxResults = options?.maxResults ?? 10;
         const chatIdFilter = options?.chatId;
         const daysBack = options?.daysBack;
+        const cutoffIso = daysBack ? new Date(Date.now() - daysBack * 86400000).toISOString() : undefined;
+        const ftsQuery = buildFtsOrQuery(query);
 
         // ─── 路径 1：向量搜索（主路径，如有 embeddingConfig） ───
         if (this.embeddingConfig) {
             try {
                 const [queryVec] = await embed([query], this.embeddingConfig);
                 if (queryVec) {
-                    // 向量搜索 topics
-                    const vecTopics = this.vectorSearchTopics(queryVec, maxResults, chatIdFilter);
+                    // 向量搜索 topics（如带 daysBack 则适当过采样再按时间过滤）
+                    const vecTopicLimit = cutoffIso ? Math.max(maxResults * 2, maxResults + 10) : maxResults;
+                    const vecTopics = this.vectorSearchTopics(queryVec, vecTopicLimit, chatIdFilter);
                     for (const t of vecTopics) {
-                        if (!topicMap.has(t.id)) topicMap.set(t.id, t);
+                        if (cutoffIso && t.startedAt < cutoffIso) continue;
+                        if (!topicMap.has(t.id)) {
+                            topicMap.set(t.id, t);
+                            if (topicMap.size >= maxResults) break;
+                        }
                     }
 
                     // 向量搜索 facts
@@ -1923,7 +2161,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                             sourceChatId: f.sourceChatId ?? null, visibility: f.visibility,
                         });
                     }
-                    log.debug("recall: 向量搜索完成", { topics: vecTopics.length, facts: vecFacts.length });
+                    log.debug("recall: 向量搜索完成", { topics: topicMap.size, facts: vecFacts.length });
                 }
             } catch (err) {
                 log.warn("recall: 向量搜索失败，回退 FTS5", { error: String(err) });
@@ -1932,40 +2170,42 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
         // ─── 路径 2：FTS5 补充搜索 ───
         // FTS5 topics
-        try {
-            let topicQuery = `
-                SELECT t.* FROM topics t
-                INNER JOIN topics_fts fts ON t.rowid = fts.rowid
-                WHERE topics_fts MATCH ?
-            `;
-            const params: unknown[] = [query];
-            if (chatIdFilter) { topicQuery += " AND t.chat_id = ?"; params.push(chatIdFilter); }
-            if (daysBack) {
-                topicQuery += " AND t.started_at >= ?";
-                params.push(new Date(Date.now() - daysBack * 86400000).toISOString());
-            }
-            topicQuery += ` LIMIT ?`;
-            params.push(maxResults);
+        if (ftsQuery) {
+            try {
+                let topicQuery = `
+                    SELECT ${TOPIC_COLUMNS_NO_EMBEDDING_PREFIXED} FROM topics t
+                    INNER JOIN topics_fts fts ON t.rowid = fts.rowid
+                    WHERE topics_fts MATCH ?
+                `;
+                const params: unknown[] = [ftsQuery];
+                if (chatIdFilter) { topicQuery += " AND t.chat_id = ?"; params.push(chatIdFilter); }
+                if (cutoffIso) {
+                    topicQuery += " AND t.started_at >= ?";
+                    params.push(cutoffIso);
+                }
+                topicQuery += ` LIMIT ?`;
+                params.push(maxResults);
 
-            const rows = this.db.prepare(topicQuery).all(...params) as Record<string, unknown>[];
-            for (const row of rows) {
-                const t = this.rowToTopicNode(row);
-                if (!topicMap.has(t.id)) topicMap.set(t.id, t);
+                const rows = this.db.prepare(topicQuery).all(...params) as Record<string, unknown>[];
+                for (const row of rows) {
+                    const t = this.rowToTopicNode(row);
+                    if (!topicMap.has(t.id)) topicMap.set(t.id, t);
+                }
+            } catch (err) {
+                log.debug("recall: FTS5 topics 失败", { error: String(err) });
             }
-        } catch (err) {
-            log.debug("recall: FTS5 topics 失败", { error: String(err) });
         }
 
         // LIKE fallback topics
         if (topicMap.size === 0) {
             try {
-                let likeQuery = "SELECT * FROM topics WHERE (label LIKE ? OR summary LIKE ? OR keywords LIKE ?)";
+                let likeQuery = `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE (label LIKE ? OR summary LIKE ? OR keywords LIKE ?)`;
                 const likePattern = `%${query}%`;
                 const params: unknown[] = [likePattern, likePattern, likePattern];
                 if (chatIdFilter) { likeQuery += " AND chat_id = ?"; params.push(chatIdFilter); }
-                if (daysBack) {
+                if (cutoffIso) {
                     likeQuery += " AND started_at >= ?";
-                    params.push(new Date(Date.now() - daysBack * 86400000).toISOString());
+                    params.push(cutoffIso);
                 }
                 likeQuery += " LIMIT ?";
                 params.push(maxResults);
@@ -1979,42 +2219,45 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         }
 
         // FTS5 facts
-        try {
-            let factQuery = `
-                SELECT cf.* FROM core_facts cf
-                INNER JOIN core_facts_fts fts ON cf.rowid = fts.rowid
-                WHERE core_facts_fts MATCH ?
-                AND (cf.expires_at IS NULL OR cf.expires_at > datetime('now'))
-            `;
-            const params: unknown[] = [query];
-            if (options?.categories?.length) {
-                factQuery += ` AND cf.category IN (${options.categories.map(() => "?").join(", ")})`;
-                params.push(...options.categories);
-            }
-            factQuery += ` LIMIT ?`;
-            params.push(maxResults);
+        if (ftsQuery) {
+            try {
+                let factQuery = `
+                    SELECT cf.id, cf.content, cf.category, cf.subject, cf.confidence, cf.source_chat_id, cf.visibility
+                    FROM core_facts cf
+                    INNER JOIN core_facts_fts fts ON cf.rowid = fts.rowid
+                    WHERE core_facts_fts MATCH ?
+                    AND (cf.expires_at IS NULL OR cf.expires_at > datetime('now'))
+                `;
+                const params: unknown[] = [ftsQuery];
+                if (options?.categories?.length) {
+                    factQuery += ` AND cf.category IN (${options.categories.map(() => "?").join(", ")})`;
+                    params.push(...options.categories);
+                }
+                factQuery += ` LIMIT ?`;
+                params.push(maxResults);
 
-            const rows = this.db.prepare(factQuery).all(...params) as Record<string, unknown>[];
-            for (const row of rows) {
-                const id = row.id as string;
-                if (!factMap.has(id)) factMap.set(id, {
-                    content: row.content as string,
-                    category: row.category as FactCategory,
-                    subject: row.subject as string,
-                    confidence: row.confidence as number,
-                    sourceChatId: (row.source_chat_id as string | null) ?? null,
-                    visibility: (row.visibility as "private" | "contextual" | "public") ?? undefined,
-                });
+                const rows = this.db.prepare(factQuery).all(...params) as Record<string, unknown>[];
+                for (const row of rows) {
+                    const id = row.id as string;
+                    if (!factMap.has(id)) factMap.set(id, {
+                        content: row.content as string,
+                        category: row.category as FactCategory,
+                        subject: row.subject as string,
+                        confidence: row.confidence as number,
+                        sourceChatId: (row.source_chat_id as string | null) ?? null,
+                        visibility: (row.visibility as "private" | "contextual" | "public") ?? undefined,
+                    });
+                }
+            } catch (err) {
+                log.debug("recall: FTS5 facts 失败", { error: String(err) });
             }
-        } catch (err) {
-            log.debug("recall: FTS5 facts 失败", { error: String(err) });
         }
 
         // LIKE fallback facts
         if (factMap.size === 0) {
             try {
                 const likePattern = `%${query}%`;
-                let likeQuery = "SELECT * FROM core_facts WHERE (content LIKE ? OR subject LIKE ?) AND (expires_at IS NULL OR expires_at > datetime('now'))";
+                let likeQuery = "SELECT id, content, category, subject, confidence, source_chat_id, visibility FROM core_facts WHERE (content LIKE ? OR subject LIKE ?) AND (expires_at IS NULL OR expires_at > datetime('now'))";
                 const params: unknown[] = [likePattern, likePattern];
                 if (options?.categories?.length) {
                     likeQuery += ` AND category IN (${options.categories.map(() => "?").join(", ")})`;
@@ -2038,35 +2281,30 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             } catch { /* LIKE fallback */ }
         }
 
-        const topics = [...topicMap.values()];
-        const facts = [...factMap.values()];
+        const topics = [...topicMap.values()].slice(0, maxResults);
+        const facts = [...factMap.values()].slice(0, maxResults);
         const sessionDigests = this.searchAgentMemory(query, {
             chatId: chatIdFilter,
             limit: maxResults,
-            after: daysBack ? new Date(Date.now() - daysBack * 86400000).toISOString() : undefined,
+            after: cutoffIso,
         });
 
-        // ─── 关联 persons（通过 topic.participants 匹配） ───
-        let persons = this.resolvePersonsFromTopics(topics);
+        // ─── 关联 persons（通过 topic.participants + chatId 匹配） ───
+        let persons = this.resolvePersonsFromTopics(topics, chatIdFilter);
 
         // 直接按 userId 查询（memory.md §4.4 Step 4）
         if (options?.userId) {
             const hasUser = persons.some(p => p.userId === options.userId);
             if (!hasUser) {
                 if (options.chatId) {
-                    const directProfile = this.getProfilesForChat(options.chatId)
-                        .find(p => p.userId === options.userId);
+                    const directProfile = this.getPersonGroupProfile(options.userId, options.chatId);
                     if (directProfile) persons = [directProfile, ...persons];
                 } else {
-                    // 无 chatId 限定时查全部群的 profile
+                    // 无 chatId 限定时按索引直接查该用户的全部群内画像（最多 5 条）
                     try {
-                        const chatIds = this.db.prepare(
-                            "SELECT DISTINCT chat_id FROM person_group_profiles WHERE user_id = ? LIMIT 5"
-                        ).all(options.userId) as { chat_id: string }[];
-                        for (const { chat_id } of chatIds) {
-                            const profile = this.getProfilesForChat(chat_id)
-                                .find(p => p.userId === options!.userId);
-                            if (profile && !persons.some(e => e.userId === profile.userId && e.chatId === profile.chatId)) {
+                        const userProfiles = this.getProfilesForUser(options.userId).slice(0, 5);
+                        for (const profile of userProfiles) {
+                            if (!persons.some(e => e.userId === profile.userId && e.chatId === profile.chatId)) {
                                 persons.push(profile);
                             }
                         }
@@ -2101,41 +2339,34 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         return { topics, facts, persons, deepSummary, sessionDigests };
     }
 
-    /** 从 topic 参与者解析关联的 person_group_profiles */
-    private resolvePersonsFromTopics(topics: TopicNode[]): PersonGroupProfile[] {
-        const userIds = new Set<string>();
-        for (const t of topics) {
-            for (const p of t.participants) userIds.add(p);
-        }
-        if (userIds.size === 0) return [];
-
+    /** 从 topic 参与者解析关联的 person_group_profiles（匹配 topic.chatId 或 preferredChatId） */
+    private resolvePersonsFromTopics(topics: TopicNode[], preferredChatId?: string): PersonGroupProfile[] {
+        const seen = new Set<string>();
         const result: PersonGroupProfile[] = [];
-        for (const uid of userIds) {
-            try {
-                const rows = this.db.prepare(
-                    "SELECT * FROM person_group_profiles WHERE user_id = ? LIMIT 1"
-                ).all(uid) as Record<string, unknown>[];
-                for (const r of rows) {
-                     result.push({
-                        userId: r.user_id as string,
-                        chatId: r.chat_id as string,
-                        dunbarTier: (r.dunbar_tier as PersonGroupProfile["dunbarTier"]) ?? 4,
-                        dunbarReason: (r.dunbar_reason as string) ?? "",
-                        affinityScore: (r.affinity_score as number) ?? 0,
-                        traits: fromJSON<string[]>(r.traits as string, []),
-                        interests: fromJSON<string[]>(r.interests as string, []),
-                        communicationStyle: (r.communication_style as string) ?? "",
-                        relationToAgent: (r.relation_to_agent as string) ?? "",
-                        recentEpisodes: fromJSON<InteractionEpisode[]>(r.recent_episodes as string, []),
-                        mergedMemory: fromJSON<MergedMemory[]>(r.merged_memory as string, []),
-                        messageCount: (r.message_count as number) ?? 0,
-                        lastSeenAt: (r.last_seen_at as string) ?? "",
-                        activeHours: fromJSON<number[]>(r.active_hours as string, []),
-                        firstSeenAt: (r.first_seen_at as string) ?? "",
-                        updatedAt: (r.updated_at as string) ?? "",
-                    });
-                }
-            } catch { /* skip */ }
+
+        for (const t of topics) {
+            const targetChatId = preferredChatId ?? t.chatId;
+            for (const uid of t.participants) {
+                try {
+                    if (targetChatId) {
+                        const key = `${uid}\0${targetChatId}`;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        const profile = this.getPersonGroupProfile(uid, targetChatId);
+                        if (profile) {
+                            result.push(profile);
+                        }
+                    } else {
+                        const fallbackKey = `${uid}\0*`;
+                        if (seen.has(fallbackKey)) continue;
+                        seen.add(fallbackKey);
+                        const profile = this.getProfilesForUser(uid)[0];
+                        if (profile && !result.some(e => e.userId === profile.userId && e.chatId === profile.chatId)) {
+                            result.push(profile);
+                        }
+                    }
+                } catch { /* skip */ }
+            }
         }
         return result;
     }
@@ -2176,85 +2407,95 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
     async browseHistory(request: HistoryBrowseRequest): Promise<HistoryBrowseResult> {
         const segments: HistoryBrowseResult["segments"] = [];
-        const contextWindow = request.contextWindow ?? 10;
         const maxSegments = request.maxSegments ?? 3;
 
-        // ─── Step 1: 意图解析（LLM 或 fallback） ───
-        let keywords: string[];
+        // ─── Step 1 & 2: 定位 topics（hints.topicId 直接短路；否则意图解析 + 向量/LIKE 搜索） ───
         let parsedHints = { ...request.hints };
-
-        if (resolveComponentProfiles("memory").length > 0 && !request.hints?.topicId) {
-            try {
-                const parsed = await this.parseIntentWithLLM(request.intent);
-                keywords = parsed.keywords;
-                if (parsed.daysBack && !parsedHints.daysBack) parsedHints.daysBack = parsed.daysBack;
-                if (parsed.userId && !parsedHints.userId) parsedHints.userId = parsed.userId;
-                log.debug("browseHistory: LLM 意图解析", { keywords, parsedHints });
-            } catch (err) {
-                log.warn("browseHistory: LLM 意图解析失败，fallback 分词", { error: String(err) });
-                keywords = request.intent.split(/\s+/).filter(w => w.length > 0);
-            }
-        } else {
-            keywords = request.intent.split(/\s+/).filter(w => w.length > 0);
-        }
-
-        if (keywords.length === 0) {
-            return { answer: "", segments: [], messagesRead: 0 };
-        }
-
-        // ─── Step 2: 定位 topics（向量搜索 + LIKE fallback） ───
         let topicRows: Record<string, unknown>[] = [];
 
-        // 机会 1：向量搜索
-        if (this.embeddingConfig) {
-            try {
-                const intentText = keywords.join(" ");
-                const [queryVec] = await embed([intentText], this.embeddingConfig);
-                if (queryVec) {
-                    const vecTopics = this.vectorSearchTopics(queryVec, maxSegments, parsedHints.chatId);
-                    // 转为原始 row 兼容后续逻辑
-                    if (vecTopics.length > 0) {
-                        topicRows = vecTopics.map(t => ({
-                            ...t,
-                            message_ids: toJSON(t.messageRange?.messageIds),
-                            chat_id: t.chatId,
-                            label: t.label,
-                            started_at: t.startedAt,
-                            ended_at: t.endedAt,
-                        })) as unknown as Record<string, unknown>[];
-                        log.debug("browseHistory: 向量搜索命中", { count: vecTopics.length });
-                    }
+        if (parsedHints.topicId) {
+            const directTopic = this.getTopicById(parsedHints.topicId);
+            if (directTopic) {
+                topicRows = [{
+                    ...directTopic,
+                    message_ids: toJSON(directTopic.messageRange?.messageIds),
+                    chat_id: directTopic.chatId,
+                    label: directTopic.label,
+                    started_at: directTopic.startedAt,
+                    ended_at: directTopic.endedAt,
+                }] as unknown as Record<string, unknown>[];
+            }
+        } else {
+            let keywords: string[];
+            if (resolveComponentProfiles("memory").length > 0) {
+                try {
+                    const parsed = await this.parseIntentWithLLM(request.intent);
+                    keywords = parsed.keywords;
+                    if (parsed.daysBack && !parsedHints.daysBack) parsedHints.daysBack = parsed.daysBack;
+                    if (parsed.userId && !parsedHints.userId) parsedHints.userId = parsed.userId;
+                    log.debug("browseHistory: LLM 意图解析", { keywords, parsedHints });
+                } catch (err) {
+                    log.warn("browseHistory: LLM 意图解析失败，fallback 分词", { error: String(err) });
+                    keywords = request.intent.split(/\s+/).filter(w => w.length > 0);
                 }
-            } catch (err) {
-                log.warn("browseHistory: 向量搜索失败", { error: String(err) });
-            }
-        }
-
-        // 机会 2：LIKE fallback
-        if (topicRows.length === 0) {
-            const conditions = keywords.map(() => "(label LIKE ? OR keywords LIKE ? OR summary LIKE ?)").join(" OR ");
-            const params: unknown[] = [];
-            for (const kw of keywords) {
-                const p = `%${kw}%`;
-                params.push(p, p, p);
+            } else {
+                keywords = request.intent.split(/\s+/).filter(w => w.length > 0);
             }
 
-            let whereClause = `WHERE (${conditions})`;
-            if (parsedHints.chatId) { whereClause += " AND chat_id = ?"; params.push(parsedHints.chatId); }
-            if (parsedHints.daysBack) {
-                whereClause += " AND started_at >= ?";
-                params.push(new Date(Date.now() - parsedHints.daysBack * 86400000).toISOString());
+            if (keywords.length === 0) {
+                return { answer: "", segments: [], messagesRead: 0 };
             }
-            if (parsedHints.topicId) { whereClause += " AND id = ?"; params.push(parsedHints.topicId); }
 
-            params.push(maxSegments);
+            // 机会 1：向量搜索
+            if (this.embeddingConfig) {
+                try {
+                    const intentText = keywords.join(" ");
+                    const [queryVec] = await embed([intentText], this.embeddingConfig);
+                    if (queryVec) {
+                        const vecTopics = this.vectorSearchTopics(queryVec, maxSegments, parsedHints.chatId);
+                        // 转为原始 row 兼容后续逻辑
+                        if (vecTopics.length > 0) {
+                            topicRows = vecTopics.map(t => ({
+                                ...t,
+                                message_ids: toJSON(t.messageRange?.messageIds),
+                                chat_id: t.chatId,
+                                label: t.label,
+                                started_at: t.startedAt,
+                                ended_at: t.endedAt,
+                            })) as unknown as Record<string, unknown>[];
+                            log.debug("browseHistory: 向量搜索命中", { count: vecTopics.length });
+                        }
+                    }
+                } catch (err) {
+                    log.warn("browseHistory: 向量搜索失败", { error: String(err) });
+                }
+            }
 
-            try {
-                topicRows = this.db.prepare(
-                    `SELECT * FROM topics ${whereClause} ORDER BY started_at DESC LIMIT ?`
-                ).all(...params) as Record<string, unknown>[];
-            } catch (err) {
-                log.debug("browseHistory: LIKE 搜索失败", { error: String(err) });
+            // 机会 2：LIKE fallback
+            if (topicRows.length === 0) {
+                const conditions = keywords.map(() => "(label LIKE ? OR keywords LIKE ? OR summary LIKE ?)").join(" OR ");
+                const params: unknown[] = [];
+                for (const kw of keywords) {
+                    const p = `%${kw}%`;
+                    params.push(p, p, p);
+                }
+
+                let whereClause = `WHERE (${conditions})`;
+                if (parsedHints.chatId) { whereClause += " AND chat_id = ?"; params.push(parsedHints.chatId); }
+                if (parsedHints.daysBack) {
+                    whereClause += " AND started_at >= ?";
+                    params.push(new Date(Date.now() - parsedHints.daysBack * 86400000).toISOString());
+                }
+
+                params.push(maxSegments);
+
+                try {
+                    topicRows = this.db.prepare(
+                        `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics ${whereClause} ORDER BY started_at DESC LIMIT ?`
+                    ).all(...params) as Record<string, unknown>[];
+                } catch (err) {
+                    log.debug("browseHistory: LIKE 搜索失败", { error: String(err) });
+                }
             }
         }
 
@@ -2274,23 +2515,16 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             }
             if (messageIds.length === 0) continue;
 
-            // 用精确 message_ids 查询归属消息
-            const placeholders = messageIds.map(() => "?").join(", ");
-            const msgRows = this.db.prepare(`
-                SELECT * FROM message_log
-                WHERE chat_id = ? AND message_id IN (${placeholders})
-                ORDER BY timestamp ASC, message_id ASC
-            `).all(
-                chatId,
-                ...messageIds,
-            ) as Record<string, unknown>[];
+            // 用分批 getMessagesByIds 避免 SQLite IN 参数超限，并按时间升序排列
+            const fetched = this.getMessagesByIds(chatId, messageIds);
+            fetched.sort((a, b) => a.timestamp.localeCompare(b.timestamp) || a.messageId.localeCompare(b.messageId));
 
-            const messages = msgRows.map(r => ({
-                messageId: String(r.message_id),
-                userId: r.user_id as string,
-                displayName: r.display_name as string,
-                text: r.text as string,
-                timestamp: r.timestamp as string,
+            const messages = fetched.map(m => ({
+                messageId: String(m.messageId),
+                userId: m.userId,
+                displayName: m.displayName,
+                text: m.text,
+                timestamp: m.timestamp,
             }));
 
             totalMessagesRead += messages.length;
@@ -2383,7 +2617,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
     getTopicsSince(chatId: string, since: string): TopicNode[] {
         const rows = this.db.prepare(
-            "SELECT * FROM topics WHERE chat_id = ? AND started_at >= ? ORDER BY started_at ASC"
+            `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE chat_id = ? AND started_at >= ? ORDER BY started_at ASC`
         ).all(chatId, since) as Record<string, unknown>[];
         log.debug("getTopicsSince", { chatId, since, count: rows.length });
         return rows.map(r => this.rowToTopicNode(r));
@@ -2394,7 +2628,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             return [];
         }
         const rows = this.db.prepare(
-            "SELECT * FROM topics WHERE chat_id = ? ORDER BY started_at DESC LIMIT ?"
+            `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE chat_id = ? ORDER BY started_at DESC LIMIT ?`
         ).all(chatId, limit) as Record<string, unknown>[];
         log.debug("getRecentTopics", { chatId, limit, count: rows.length });
         // 返回按时间正序（旧→新），与 getTopicsSince 行为一致
@@ -2402,7 +2636,9 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     }
 
     getTopicById(topicId: string): TopicNode | null {
-        const row = this.db.prepare("SELECT * FROM topics WHERE id = ? LIMIT 1").get(topicId) as Record<string, unknown> | undefined;
+        const row = this.db.prepare(
+            `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE id = ? LIMIT 1`
+        ).get(topicId) as Record<string, unknown> | undefined;
         return row ? this.rowToTopicNode(row) : null;
     }
 
@@ -2498,6 +2734,21 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             firstSeenAt: (r.first_seen_at as string) ?? "",
             updatedAt: (r.updated_at as string) ?? "",
         };
+    }
+
+    getPersonGroupProfile(userId: string, chatId: string): PersonGroupProfile | null {
+        if (!userId || typeof userId !== "string" || !chatId || typeof chatId !== "string") {
+            return null;
+        }
+        const row = this.db.prepare(
+            `SELECT p.*, i.display_name, gm.chat_title
+             FROM person_group_profiles p
+             LEFT JOIN person_identities i ON i.user_id = p.user_id
+             LEFT JOIN group_models gm ON gm.chat_id = p.chat_id
+             WHERE p.user_id = ? AND p.chat_id = ?
+             LIMIT 1`
+        ).get(userId, chatId) as Record<string, unknown> | undefined;
+        return row ? this.profileRowToObj(row) : null;
     }
 
     getProfilesForChat(chatId: string): PersonGroupProfile[] {
@@ -2747,12 +2998,13 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             params.push(options.before);
         }
         if (options.excludeTopicIds?.length) {
-            whereClauses.push(`t.id NOT IN (${options.excludeTopicIds.map(() => "?").join(", ")})`);
-            params.push(...options.excludeTopicIds);
+            const placeholders = options.excludeTopicIds.map(() => "?").join(", ");
+            whereClauses.push(`t.id NOT IN (${placeholders}) AND (t.pipeline_topic_id IS NULL OR t.pipeline_topic_id NOT IN (${placeholders}))`);
+            params.push(...options.excludeTopicIds, ...options.excludeTopicIds);
         }
 
         const sql = [
-            "SELECT t.*",
+            `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING_PREFIXED}`,
             "FROM topics t",
             `WHERE ${whereClauses.join(" AND ")}`,
             "ORDER BY t.started_at DESC",
@@ -2907,7 +3159,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const identity = this.getPersonIdentity(userId);
         const globalProfile = this.getPersonProfile(userId);
         const groupProfile = chatId
-            ? this.getProfilesForChat(chatId).find((profile) => profile.userId === userId) ?? null
+            ? this.getPersonGroupProfile(userId, chatId)
             : null;
         const recentFacts = this.db.prepare(`
             SELECT id, subject, category, content, confidence,
@@ -3473,7 +3725,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const offset = options?.offset ?? 0;
 
         let countSql = "SELECT COUNT(*) as cnt FROM core_facts WHERE 1=1";
-        let querySql = "SELECT * FROM core_facts WHERE 1=1";
+        let querySql = `SELECT ${CORE_FACT_COLUMNS_NO_EMBEDDING} FROM core_facts WHERE 1=1`;
         const params: unknown[] = [];
 
         if (options?.subject) {
@@ -3528,62 +3780,76 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         confidence?: number;
         expiresAt?: string | null;
     } & CoreFactProvenance): boolean {
-        const ts = now();
-        const builder = new SafeUpdateBuilder("core_facts");
-        if (data.content !== undefined) builder.set("content", data.content);
-        if (data.category !== undefined) builder.set("category", data.category);
-        if (data.confidence !== undefined) builder.set("confidence", data.confidence);
-        if (data.expiresAt !== undefined) builder.set("expires_at", data.expiresAt);
-        if (data.sourceChatId !== undefined) builder.set("source_chat_id", data.sourceChatId);
-        if (data.sourceChatTitle !== undefined) builder.set("source_chat_title", data.sourceChatTitle);
-        if (data.sourceTopicId !== undefined) builder.set("source_topic_id", data.sourceTopicId);
-        if (data.sourceTopicLabel !== undefined) builder.set("source_topic_label", data.sourceTopicLabel);
-        if (data.sourceMessageIds !== undefined) builder.set("source_message_ids", toJSON(data.sourceMessageIds));
-        if (data.sourceInteractionIds !== undefined) builder.set("source_interaction_ids", toJSON(data.sourceInteractionIds));
-        if (data.observedAt !== undefined) builder.set("observed_at", data.observedAt);
-        if (data.visibility !== undefined) builder.set("visibility", data.visibility);
-        if (data.sensitivity !== undefined) builder.set("sensitivity", data.sensitivity);
-        builder.set("updated_at", ts);
-        builder.where("id", id);
+        return this.runInTransaction(() => {
+            const ts = now();
+            const builder = new SafeUpdateBuilder("core_facts");
+            if (data.content !== undefined) {
+                builder.set("content", data.content);
+                // 内容变更时清空旧 embedding，避免旧向量继续匹配过期语义
+                builder.set("embedding", null);
+            }
+            if (data.category !== undefined) builder.set("category", data.category);
+            if (data.confidence !== undefined) builder.set("confidence", data.confidence);
+            if (data.expiresAt !== undefined) builder.set("expires_at", data.expiresAt);
+            if (data.sourceChatId !== undefined) builder.set("source_chat_id", data.sourceChatId);
+            if (data.sourceChatTitle !== undefined) builder.set("source_chat_title", data.sourceChatTitle);
+            if (data.sourceTopicId !== undefined) builder.set("source_topic_id", data.sourceTopicId);
+            if (data.sourceTopicLabel !== undefined) builder.set("source_topic_label", data.sourceTopicLabel);
+            if (data.sourceMessageIds !== undefined) builder.set("source_message_ids", toJSON(data.sourceMessageIds));
+            if (data.sourceInteractionIds !== undefined) builder.set("source_interaction_ids", toJSON(data.sourceInteractionIds));
+            if (data.observedAt !== undefined) builder.set("observed_at", data.observedAt);
+            if (data.visibility !== undefined) builder.set("visibility", data.visibility);
+            if (data.sensitivity !== undefined) builder.set("sensitivity", data.sensitivity);
+            builder.set("updated_at", ts);
+            builder.where("id", id);
 
-        if (!builder.hasSets) return false;
-        const { sql, params } = builder.build();
-        const result = this.db.prepare(sql).run(...params);
+            if (!builder.hasSets) return false;
+            const { sql, params } = builder.build();
+            const result = this.db.prepare(sql).run(...params);
 
-        // 同步 FTS5
-        if (data.content !== undefined) {
-            try {
-                const row = this.db.prepare("SELECT rowid, subject FROM core_facts WHERE id = ?").get(id) as { rowid: number; subject: string } | undefined;
-                if (row) {
-                    this.db.prepare("DELETE FROM core_facts_fts WHERE rowid = ?").run(row.rowid);
-                    this.db.prepare("INSERT INTO core_facts_fts(rowid, content, subject) VALUES (?, ?, ?)").run(row.rowid, data.content, row.subject);
+            // 同步 FTS5 + 清理过期的 vec0 索引
+            if (data.content !== undefined && result.changes > 0) {
+                try {
+                    const row = this.db.prepare("SELECT rowid, subject FROM core_facts WHERE id = ?").get(id) as { rowid: number; subject: string } | undefined;
+                    if (row) {
+                        this.db.prepare("DELETE FROM core_facts_fts WHERE rowid = ?").run(row.rowid);
+                        this.db.prepare("INSERT INTO core_facts_fts(rowid, content, subject) VALUES (?, ?, ?)").run(row.rowid, data.content, row.subject);
+                    }
+                } catch { /* FTS sync */ }
+
+                if (this.sqliteVecAvailable) {
+                    try {
+                        this.db.prepare("DELETE FROM facts_vec WHERE fact_id = ?").run(id);
+                    } catch { /* vec cleanup */ }
                 }
-            } catch { /* FTS sync */ }
-        }
+            }
 
-        log.info("updateFact", { id, changed: result.changes > 0 });
-        return result.changes > 0;
+            log.info("updateFact", { id, changed: result.changes > 0 });
+            return result.changes > 0;
+        });
     }
 
     /** 按 ID 删除 core_fact（含 FTS5 + vec0 清理） */
     deleteFact(id: string): boolean {
-        // 先取 source_chat_id（用于解析远程 bank 做 tombstone）+ rowid（FTS 清理）
-        const meta = this.db.prepare("SELECT rowid, source_chat_id FROM core_facts WHERE id = ?")
-            .get(id) as { rowid: number; source_chat_id?: string | null } | undefined;
+        return this.runInTransaction(() => {
+            // 先取 source_chat_id（用于解析远程 bank 做 tombstone）+ rowid（FTS 清理）
+            const meta = this.db.prepare("SELECT rowid, source_chat_id FROM core_facts WHERE id = ?")
+                .get(id) as { rowid: number; source_chat_id?: string | null } | undefined;
 
-        // FTS5 cleanup
-        try {
-            if (meta) this.db.prepare("DELETE FROM core_facts_fts WHERE rowid = ?").run(meta.rowid);
-        } catch { /* FTS */ }
+            // FTS5 cleanup
+            try {
+                if (meta) this.db.prepare("DELETE FROM core_facts_fts WHERE rowid = ?").run(meta.rowid);
+            } catch { /* FTS */ }
 
-        // vec0 cleanup
-        if (this.sqliteVecAvailable) {
-            try { this.db.prepare("DELETE FROM facts_vec WHERE fact_id = ?").run(id); } catch { /* vec */ }
-        }
+            // vec0 cleanup
+            if (this.sqliteVecAvailable) {
+                try { this.db.prepare("DELETE FROM facts_vec WHERE fact_id = ?").run(id); } catch { /* vec */ }
+            }
 
-        const result = this.db.prepare("DELETE FROM core_facts WHERE id = ?").run(id);
-        log.info("deleteFact", { id, deleted: result.changes > 0 });
-        return result.changes > 0;
+            const result = this.db.prepare("DELETE FROM core_facts WHERE id = ?").run(id);
+            log.info("deleteFact", { id, deleted: result.changes > 0 });
+            return result.changes > 0;
+        });
     }
 
     /** 分页列出 interactions */
@@ -3856,7 +4122,9 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     }
 
     private getSessionDigestById(id: string): SessionDigestEntry | null {
-        const row = this.db.prepare("SELECT * FROM session_digests WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+        const row = this.db.prepare(
+            `SELECT ${SESSION_DIGEST_COLUMNS_NO_EMBEDDING} FROM session_digests WHERE id = ?`
+        ).get(id) as Record<string, unknown> | undefined;
         return row ? this.rowToSessionDigest(row) : null;
     }
 
@@ -3894,7 +4162,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         };
     }
 
-    private upsertSessionDigestFts(
+    private insertSessionDigestFts(
         id: string,
         content: string,
         tags: string[],
@@ -3902,7 +4170,6 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         sourceChatTitle: string | null,
     ): void {
         try {
-            this.db.prepare("DELETE FROM session_digests_fts WHERE id = ?").run(id);
             this.db.prepare(`
                 INSERT INTO session_digests_fts (id, content, tags, actor_id, source_chat_title)
                 VALUES (?, ?, ?, ?, ?)
@@ -3959,7 +4226,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         params.push(limit);
         try {
             const rows = this.db.prepare(`
-                SELECT sd.*
+                SELECT ${SESSION_DIGEST_COLUMNS_NO_EMBEDDING_PREFIXED}
                 FROM ${from}
                 ${where}
                 ORDER BY sd.created_at DESC, sd.id DESC
@@ -4003,10 +4270,14 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             conditions.push("created_at <= ?");
             params.push(options.before);
         }
+        for (const tag of options.tags ?? []) {
+            conditions.push("tags LIKE ?");
+            params.push(`%"${tag}"%`);
+        }
         const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
         params.push(limit);
         const rows = this.db.prepare(`
-            SELECT * FROM session_digests
+            SELECT ${SESSION_DIGEST_COLUMNS_NO_EMBEDDING} FROM session_digests
             ${where}
             ORDER BY created_at DESC, id DESC
             LIMIT ?

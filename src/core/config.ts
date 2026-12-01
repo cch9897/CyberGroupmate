@@ -119,7 +119,7 @@ export interface EmbeddingConfig {
 }
 
 /** 组件路由中可配置超时的组件名 */
-export type RoutingComponentKey = 'meta' | 'session' | 'recording_cluster' | 'recording_triage' | 'post_task_followup' | 'reflection' | 'compact' | 'memory' | 'vision';
+export type RoutingComponentKey = 'meta' | 'session' | 'polisher' | 'recording_cluster' | 'recording_triage' | 'post_task_followup' | 'reflection' | 'compact' | 'memory' | 'vision' | 'sticker_detector';
 
 /** 组件级 LLM 路由 — 每个组件可指定一个或多个 profile（fallback chain） */
 export interface LLMRoutingConfig {
@@ -127,6 +127,8 @@ export interface LLMRoutingConfig {
     meta?: string | string[];
     /** CodeAct 多轮交互（session-runner） */
     session?: string | string[];
+    /** 最终输出文字润色模型（发往平台前的去 AI 味润色） */
+    polisher?: string | string[];
     /** 话题聚类（recording-pipeline Step 1） */
     recording_cluster?: string | string[];
     /** 话题摘要 + Triage（recording-pipeline Step 2） */
@@ -141,6 +143,8 @@ export interface LLMRoutingConfig {
     memory?: string | string[];
     /** Vision 描述（vision-processor，独立配置） */
     vision?: string | string[];
+    /** 异步表情包检测（sticker-detector，未配置时自动回退到 vision → session） */
+    sticker_detector?: string | string[];
     /** 每组件 LLM 请求超时（毫秒）。未设置的组件使用默认 60000 */
     /** @deprecated 兼容旧配置：recording 会被同时应用到 recording_cluster 和 recording_triage */
     recording?: string | string[];
@@ -296,6 +300,13 @@ export interface SubagentExternalConfig {
     alertEngagementThreshold?: number;
     /** Subagent 发言后等待群聊自然发酵并接管 L0 追问的窗口时长 (ms)。默认 120000 */
     postTaskWindowMs?: number;
+    /**
+     * Layer 0 直接提及（DM / @mention / 名字提及 / 回复 bot）是否跳过 Meta 直达 Subagent。
+     * 开启后大幅缩短首次响应延迟；需要跨群协调时 Subagent 仍可通过 runtime.elevate() 交回 Meta。默认 true。
+     */
+    directFastPath?: boolean;
+    /** Layer 0 直达 Subagent 前的短合并防抖窗口 (ms)，用于合并同一用户的连续刷屏消息。默认 1000。 */
+    directFastPathDebounceMs?: number;
     /**
      * post-task follow-up 判定器是否识别新消息中的图片。
      * 开启时会下载并识别新批次图片（判定 profile 支持 vision 时内联图片）；
@@ -545,6 +556,24 @@ export interface GroundingConfig {
     baseUrl?: string;
     /** 使用的模型（Grok 默认 grok-3-mini-fast，Google 默认 gemini-2.0-flash-lite，custom 必填，如 google/gemini-3-flash-preview） */
     model?: string;
+    /** 请求超时（毫秒），防止联网查证卡死回复链路。默认 8000 */
+    timeoutMs?: number;
+}
+
+/** 最终输出文字润色模型配置 */
+export interface OutputPolisherConfig {
+    /** 是否启用最终输出文字润色。默认 false */
+    enabled: boolean;
+    /** 低于此字符数的极短消息跳过润色（如“好”“？”）。默认 4 */
+    minChars?: number;
+    /** 包含代码块/长代码时跳过润色，防止破坏代码格式。默认 true */
+    skipCodeBlocks?: boolean;
+    /** 附带的近期群聊上下文条数，用于匹配群聊语境与语气。默认 6 */
+    contextMessages?: number;
+    /** 是否对润色调用强制关闭 thinking（强烈建议开启以保证低延迟）。默认 true */
+    disableThinking?: boolean;
+    /** 额外润色要求（可选，追加到润色系统提示词末尾） */
+    customPrompt?: string;
 }
 
 /**
@@ -607,6 +636,8 @@ export interface AppConfig {
     mcpServers?: McpServerPreConfig[];
     /** Grounding（联网事实查证）配置 */
     grounding?: GroundingConfig;
+    /** 最终输出文字润色配置 */
+    outputPolisher?: OutputPolisherConfig;
     /** LLM 请求限速配置 */
     rateLimiting?: import("./llm-rate-limiter.js").RateLimitConfig;
     /** Background Agent 配置 */
@@ -697,7 +728,7 @@ export function loadConfig(configPath?: string, forceReload?: boolean): AppConfi
     // 解析 per-component timeouts
     const rawTimeouts = (fileRouting.timeouts ?? {}) as Record<string, unknown>;
     const parsedTimeouts: LLMRoutingConfig['timeouts'] = {};
-    for (const key of ['meta', 'session', 'recording_cluster', 'recording_triage', 'post_task_followup', 'recording', 'reflection', 'compact', 'memory', 'vision'] as const) {
+    for (const key of ['meta', 'session', 'polisher', 'recording_cluster', 'recording_triage', 'post_task_followup', 'recording', 'reflection', 'compact', 'memory', 'vision', 'sticker_detector'] as const) {
         if (rawTimeouts[key] != null) {
             parsedTimeouts[key] = num(rawTimeouts[key], 60000);
         }
@@ -708,6 +739,7 @@ export function loadConfig(configPath?: string, forceReload?: boolean): AppConfi
     const llmRouting: LLMRoutingConfig = {
         meta: parseRoutingValue(fileRouting.meta),
         session: parseRoutingValue(fileRouting.session),
+        polisher: parseRoutingValue(fileRouting.polisher),
         recording_cluster: parseRoutingValue(fileRouting.recording_cluster) ?? recordingFallback,
         recording_triage: parseRoutingValue(fileRouting.recording_triage) ?? recordingFallback,
         post_task_followup: parseRoutingValue(fileRouting.post_task_followup),
@@ -715,6 +747,7 @@ export function loadConfig(configPath?: string, forceReload?: boolean): AppConfi
         compact: parseRoutingValue(fileRouting.compact),
         memory: parseRoutingValue(fileRouting.memory),
         vision: parseRoutingValue(fileRouting.vision),
+        sticker_detector: parseRoutingValue(fileRouting.sticker_detector),
         timeouts: Object.keys(parsedTimeouts).length > 0 ? parsedTimeouts : undefined,
     };
 
@@ -818,6 +851,7 @@ export function loadConfig(configPath?: string, forceReload?: boolean): AppConfi
         emergencyBlock: parseEmergencyBlockConfig(fileConfig),
         mcpServers: parseMcpServersConfig(fileConfig),
         grounding: parseGroundingConfig(fileConfig),
+        outputPolisher: parseOutputPolisherConfig(fileConfig),
         rateLimiting: parseRateLimitingConfig(fileConfig),
         backgroundAgent: parseBackgroundAgentConfig(fileConfig),
     };
@@ -867,6 +901,10 @@ export function resolveComponentTimeout(component: RoutingComponentKey, config?:
     // 兼容旧配置：recording_cluster / recording_triage 可 fallback 到 recording
     if (component === 'recording_cluster' || component === 'recording_triage') {
         return cfg.llmRouting.timeouts?.['recording' as keyof typeof cfg.llmRouting.timeouts];
+    }
+    // sticker_detector 未单独设置超时时，回退到 vision 超时
+    if (component === 'sticker_detector') {
+        return cfg.llmRouting.timeouts?.vision;
     }
     return undefined;
 }
@@ -1152,6 +1190,8 @@ function parseSubagentConfig(fileConfig: Record<string, unknown>): SubagentExter
         pollInterval: raw.poll_interval != null ? num(raw.poll_interval, 5000) : undefined,
         alertEngagementThreshold: raw.alert_engagement_threshold != null ? num(raw.alert_engagement_threshold, 60) : undefined,
         postTaskWindowMs: raw.post_task_window_ms != null ? num(raw.post_task_window_ms, 120000) : undefined,
+        directFastPath: raw.direct_fast_path != null ? Boolean(raw.direct_fast_path) : undefined,
+        directFastPathDebounceMs: raw.direct_fast_path_debounce_ms != null ? num(raw.direct_fast_path_debounce_ms, 1000) : undefined,
         postTaskFollowUpImageRecognition: raw.post_task_followup_image_recognition != null ? Boolean(raw.post_task_followup_image_recognition) : undefined,
         restrictAdapterWritesToBoundChat: raw.restrict_adapter_writes_to_bound_chat != null ? Boolean(raw.restrict_adapter_writes_to_bound_chat) : undefined,
         deduplicateSentMessages: raw.deduplicate_sent_messages != null ? Boolean(raw.deduplicate_sent_messages) : undefined,
@@ -1292,6 +1332,22 @@ function parseGroundingConfig(fileConfig: Record<string, unknown>): GroundingCon
         apiKey,
         baseUrl: str(raw.base_url),
         model: str(raw.model),
+        timeoutMs: raw.timeout_ms != null ? num(raw.timeout_ms, 8000) : undefined,
+    };
+}
+
+// ─── Output Polisher 配置解析 ───
+
+function parseOutputPolisherConfig(fileConfig: Record<string, unknown>): OutputPolisherConfig | undefined {
+    const raw = (fileConfig.output_polisher ?? fileConfig.outputPolisher) as Record<string, unknown> | undefined;
+    if (!raw || typeof raw !== "object") return undefined;
+    return {
+        enabled: raw.enabled === true,
+        minChars: (raw.min_chars ?? raw.minChars) != null ? num(raw.min_chars ?? raw.minChars, 4) : undefined,
+        skipCodeBlocks: (raw.skip_code_blocks ?? raw.skipCodeBlocks) != null ? Boolean(raw.skip_code_blocks ?? raw.skipCodeBlocks) : undefined,
+        contextMessages: (raw.context_messages ?? raw.contextMessages) != null ? num(raw.context_messages ?? raw.contextMessages, 6) : undefined,
+        disableThinking: (raw.disable_thinking ?? raw.disableThinking) != null ? Boolean(raw.disable_thinking ?? raw.disableThinking) : undefined,
+        customPrompt: str(raw.custom_prompt ?? raw.customPrompt),
     };
 }
 
@@ -1785,6 +1841,8 @@ export function serializeConfigToObject(config: AppConfig): Record<string, unkno
         if (sa.pollInterval != null) s.poll_interval = sa.pollInterval;
         if (sa.alertEngagementThreshold != null) s.alert_engagement_threshold = sa.alertEngagementThreshold;
         if (sa.postTaskWindowMs != null) s.post_task_window_ms = sa.postTaskWindowMs;
+        if (sa.directFastPath != null) s.direct_fast_path = sa.directFastPath;
+        if (sa.directFastPathDebounceMs != null) s.direct_fast_path_debounce_ms = sa.directFastPathDebounceMs;
         if (sa.postTaskFollowUpImageRecognition != null) {
             s.post_task_followup_image_recognition = sa.postTaskFollowUpImageRecognition;
         }
@@ -1891,12 +1949,27 @@ export function serializeConfigToObject(config: AppConfig): Record<string, unkno
     // grounding
     if (config.grounding) {
         const g: Record<string, unknown> = {
+            enabled: config.grounding.enabled !== false,
             provider: config.grounding.provider,
             api_key: config.grounding.apiKey,
         };
         if (config.grounding.baseUrl) g.base_url = config.grounding.baseUrl;
         if (config.grounding.model) g.model = config.grounding.model;
+        if (config.grounding.timeoutMs != null) g.timeout_ms = config.grounding.timeoutMs;
         obj.grounding = g;
+    }
+
+    // output_polisher
+    if (config.outputPolisher) {
+        const op: Record<string, unknown> = {
+            enabled: config.outputPolisher.enabled === true,
+        };
+        if (config.outputPolisher.minChars != null) op.min_chars = config.outputPolisher.minChars;
+        if (config.outputPolisher.skipCodeBlocks != null) op.skip_code_blocks = config.outputPolisher.skipCodeBlocks;
+        if (config.outputPolisher.contextMessages != null) op.context_messages = config.outputPolisher.contextMessages;
+        if (config.outputPolisher.disableThinking != null) op.disable_thinking = config.outputPolisher.disableThinking;
+        if (config.outputPolisher.customPrompt) op.custom_prompt = config.outputPolisher.customPrompt;
+        obj.output_polisher = op;
     }
 
     // rate_limiting

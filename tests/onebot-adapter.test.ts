@@ -715,7 +715,7 @@ describe("OneBotAdapter", () => {
         nc.dispose();
     });
 
-    it("pokeUser routes to group_poke for group chats", async () => {
+    it("pokeUser routes to group_poke for group chats and friend_poke for private chats", async () => {
         const nc = makeNC();
         const adapter = new OneBotAdapter(makeConfig(), nc);
         const calls: Array<{ action: string; params: Record<string, unknown> }> = [];
@@ -729,16 +729,14 @@ describe("OneBotAdapter", () => {
         };
 
         await adapter.handleCall("onebot.pokeUser", ["onebot:group:979200391", "12345678"]);
+        await adapter.handleCall("onebot.pokeUser", ["onebot:private:112233"]);
+        await adapter.handleCall("onebot.pokeUser", ["onebot:private:112233", "onebot:445566"]);
 
         assert.deepEqual(calls, [
             { action: "group_poke", params: { group_id: 979200391, user_id: 12345678 } },
+            { action: "friend_poke", params: { user_id: 112233 } },
+            { action: "friend_poke", params: { user_id: 445566 } },
         ]);
-
-        // 私聊场景应抛错
-        await assert.rejects(
-            adapter.handleCall("onebot.pokeUser", ["onebot:private:1", "2"]),
-            /仅支持群聊/,
-        );
 
         nc.dispose();
     });
@@ -1022,5 +1020,302 @@ describe("OneBotAdapter", () => {
         assert.equal(events.length, 0);
 
         nc.dispose();
+    });
+
+    it("backfills missing reply targets via get_msg and detects reply-to-bot without @", async () => {
+        const nc = makeNC();
+        const events = captureEvents(nc);
+        const backfilled: Array<Record<string, unknown>> = [];
+        const adapter = new OneBotAdapter(makeConfig(), nc, undefined, "赛博群友", undefined, {
+            getMessageMeta: () => null,
+            onFetchedMessage: (entry) => backfilled.push(entry),
+        });
+
+        // @ts-expect-error - override private method for focused ingress test
+        adapter.callAction = async (action: string, params: Record<string, unknown>) => {
+            if (action === "get_group_info") return { group_id: 42, group_name: "Test QQ Group" };
+            if (action === "get_msg") {
+                assert.deepEqual(params, { message_id: 5001 });
+                return {
+                    message_id: 5001,
+                    time: 1769999900,
+                    user_id: 123456789,
+                    sender: { user_id: 123456789, nickname: "BotSelf", card: "群助手" },
+                    message: [{ type: "text", data: { text: "之前我说的那条结论" } }],
+                };
+            }
+            throw new Error(`unexpected action: ${action}`);
+        };
+
+        // 用户仅带 reply 段（删除了自动 @），引用 bot 更早发出的消息 5001
+        // @ts-expect-error - invoke private websocket handler
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 777,
+            message_id: 9010,
+            time: 1770000500,
+            sender: { user_id: 777, nickname: "Alice" },
+            message: [
+                { type: "reply", data: { message_id: "5001" } },
+                { type: "text", data: { text: "那如果换个条件呢？" } },
+            ],
+        }));
+        await waitForAsyncHandlers();
+
+        assert.equal(events.length, 1);
+        assert.equal(events[0].replyToMessageId, "5001");
+        assert.equal(events[0].replyTo, "群助手");
+        assert.equal(events[0].replyToUserId, "onebot:123456789");
+        assert.equal(events[0].replyToText, "之前我说的那条结论");
+        assert.equal(events[0].repliedToAgent, true);
+        assert.equal(events[0]._urgent, true);
+
+        assert.equal(backfilled.length, 1);
+        assert.equal(backfilled[0].messageId, "5001");
+        assert.equal(backfilled[0].chatId, "onebot:group:42");
+        assert.equal(backfilled[0].userId, "onebot:123456789");
+        assert.equal(backfilled[0].text, "之前我说的那条结论");
+
+        nc.dispose();
+    });
+
+    it("expands merged forward segments via get_forward_msg and parses rich JSON/XML/face segments", async () => {
+        const nc = makeNC();
+        const events = captureEvents(nc);
+        const adapter = new OneBotAdapter(makeConfig(), nc);
+
+        // @ts-expect-error - override private method
+        adapter.callAction = async (action: string, params: Record<string, unknown>) => {
+            if (action === "get_group_info") return { group_id: 42, group_name: "Test QQ Group" };
+            if (action === "get_forward_msg") {
+                assert.equal(params.id, "fwd-99");
+                return {
+                    messages: [
+                        {
+                            sender: { nickname: "张三", user_id: 1001 },
+                            message: [{ type: "text", data: { text: "第一句原话" } }],
+                        },
+                        {
+                            type: "node",
+                            data: {
+                                name: "李四",
+                                uin: "1002",
+                                content: [
+                                    { type: "face", data: { id: "277" } },
+                                    { type: "text", data: { text: " 附议" } },
+                                ],
+                            },
+                        },
+                    ],
+                };
+            }
+            throw new Error(`unexpected action: ${action}`);
+        };
+
+        // 1) 合并转发消息
+        // @ts-expect-error - invoke private websocket handler
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 777,
+            message_id: 9020,
+            time: 1770000600,
+            sender: { user_id: 777, nickname: "Alice" },
+            message: [{ type: "forward", data: { id: "fwd-99" } }],
+        }));
+
+        // 2) 小程序 JSON 卡片 + QQ 系统表情
+        // @ts-expect-error - invoke private websocket handler
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 778,
+            message_id: 9021,
+            time: 1770000601,
+            sender: { user_id: 778, nickname: "Bob" },
+            message: [
+                {
+                    type: "json",
+                    data: {
+                        data: JSON.stringify({
+                            app: "com.tencent.miniapp_01",
+                            prompt: "[QQ小程序]哔哩哔哩",
+                            meta: {
+                                detail_1: {
+                                    title: "哔哩哔哩",
+                                    desc: "超离谱的编程整活视频",
+                                    qqdocurl: "https://b23.tv/abcdef",
+                                },
+                            },
+                        }),
+                    },
+                },
+                { type: "face", data: { id: "14" } },
+            ],
+        }));
+        await waitForAsyncHandlers();
+
+        assert.equal(events.length, 2);
+        const fwdEvent = events.find(e => e.messageId === "9020");
+        const cardEvent = events.find(e => e.messageId === "9021");
+        assert.ok(fwdEvent);
+        assert.ok(cardEvent);
+        assert.match(String(fwdEvent.text), /\[合并转发聊天记录\]/);
+        assert.match(String(fwdEvent.text), /- 张三: 第一句原话/);
+        assert.match(String(fwdEvent.text), /- 李四: \[🎭 QQ表情:汪汪\] 附议/);
+        assert.equal(Array.isArray(fwdEvent.forwardedMessages), true);
+
+        assert.equal(
+            cardEvent.text,
+            "[卡片分享: 哔哩哔哩 — 超离谱的编程整活视频 https://b23.tv/abcdef][🎭 QQ表情:微笑]",
+        );
+
+        nc.dispose();
+    });
+
+    it("synthesizes emoji reaction, recall, group ban, and isolates per-group cards", async () => {
+        const nc = makeNC();
+        const events = captureEvents(nc);
+        const adapter = new OneBotAdapter(makeConfig(), nc);
+
+        // @ts-expect-error - fake connected ws for handleCall guard
+        adapter.ws = { readyState: 1 };
+        // @ts-expect-error - override private method
+        adapter.callAction = async (action: string, params: Record<string, unknown>) => {
+            if (action === "get_group_info") return { group_id: params.group_id, group_name: `Group${params.group_id}` };
+            if (action === "get_group_member_info") return { user_id: params.user_id, card: "", nickname: `GlobalNick${params.user_id}` };
+            if (action === "get_stranger_info") return { user_id: params.user_id, nickname: `GlobalNick${params.user_id}` };
+            if (action === "send_group_msg") return { message_id: 8801 };
+            throw new Error(`unexpected action: ${action}`);
+        };
+
+        // Bot 先发一条群消息 8801（自动记入 recentMessageMetaCache）
+        await adapter.handleCall("onebot.sendText", ["onebot:group:42", "大家觉得怎么样"]);
+
+        // 群 42 名片变更不应污染群 99
+        // @ts-expect-error - invoke private ws handler
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "notice",
+            notice_type: "group_card",
+            self_id: "123456789",
+            group_id: 42,
+            user_id: 777,
+            card_new: "四十二群专属名片",
+        }));
+
+        // 群友对 Bot 消息 8801 贴 👍 (Unicode 128077)
+        // @ts-expect-error - invoke private ws handler
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "notice",
+            notice_type: "group_msg_emoji_like",
+            self_id: "123456789",
+            group_id: 42,
+            user_id: 777,
+            message_id: 8801,
+            likes: [{ emoji_id: "128077", count: 1 }],
+            is_add: true,
+            time: 1770000700,
+        }));
+
+        // 管理员在群 42 禁言 Bot 600 秒，随后解除禁言
+        // @ts-expect-error - invoke private ws handler
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "notice",
+            notice_type: "group_ban",
+            sub_type: "ban",
+            self_id: "123456789",
+            group_id: 42,
+            operator_id: 888,
+            user_id: 123456789,
+            duration: 600,
+            time: 1770000705,
+        }));
+        await waitForAsyncHandlers();
+
+        await assert.rejects(
+            adapter.handleCall("onebot.sendText", ["onebot:group:42", "禁言期间发消息"]),
+            /群禁言中/,
+        );
+
+        // @ts-expect-error - invoke private ws handler
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "notice",
+            notice_type: "group_ban",
+            sub_type: "lift_ban",
+            self_id: "123456789",
+            group_id: 42,
+            operator_id: 888,
+            user_id: 123456789,
+            duration: 0,
+            time: 1770000710,
+        }));
+        await waitForAsyncHandlers();
+
+        // 解禁后恢复可发送
+        await adapter.handleCall("onebot.sendText", ["onebot:group:42", "解禁啦"]);
+
+        // 群 99 提及 777 时应走 GlobalNick777，而非群 42 的名片
+        // @ts-expect-error - invoke private method
+        const group99Name = await adapter.fetchMentionDisplayName("777", "99");
+        assert.equal(group99Name, "GlobalNick777");
+
+        const reactionEvt = events.find(e => e.payload?.platformData?.originalType === "notice.group_msg_emoji_like");
+        assert.ok(reactionEvt);
+        assert.equal(reactionEvt.displayName, "四十二群专属名片");
+        assert.equal(reactionEvt.text, "[👍 表态] 给消息贴了「👍」");
+        assert.equal(reactionEvt.replyToMessageId, "8801");
+        assert.equal(reactionEvt.replyToText, "大家觉得怎么样");
+        assert.equal(reactionEvt.mentionsAgent, true);
+        assert.equal(reactionEvt._urgent, true);
+
+        nc.dispose();
+    });
+
+    it("falls back to get_record and get_group_file_url for audio and group file downloads", async () => {
+        const nc = makeNC();
+        const adapter = new OneBotAdapter(makeConfig(), nc);
+        const voiceBytes = Buffer.from("mp3-voice-bytes");
+        const docBytes = Buffer.from("pdf-doc-bytes");
+        const originalFetch = globalThis.fetch;
+
+        // @ts-expect-error - fake connected ws
+        adapter.ws = { readyState: 1 };
+        // @ts-expect-error - override private method
+        adapter.callAction = async (action: string, params: Record<string, unknown>) => {
+            if (action === "get_record") {
+                assert.equal(params.file, "voice_clip.amr");
+                return { base64: voiceBytes.toString("base64") };
+            }
+            if (action === "get_image" || action === "get_file") {
+                throw new Error("not an image or cached file");
+            }
+            if (action === "get_group_file_url") {
+                assert.deepEqual(params, { group_id: 42, file_id: "/group-file-id" });
+                return { url: "https://files.example.test/doc.pdf" };
+            }
+            throw new Error(`unexpected action: ${action}`);
+        };
+        globalThis.fetch = async (url) => {
+            assert.equal(String(url), "https://files.example.test/doc.pdf");
+            return new Response(docBytes, { status: 200 });
+        };
+
+        try {
+            const voiceRes = await adapter.handleCall("onebot.downloadMedia", ["voice_clip.amr", "onebot:group:42"]) as { buffer: string };
+            assert.equal(voiceRes.buffer, voiceBytes.toString("base64"));
+
+            const fileRes = await adapter.handleCall("onebot.downloadMedia", ["/group-file-id", "onebot:group:42"]) as { buffer: string };
+            assert.equal(fileRes.buffer, docBytes.toString("base64"));
+        } finally {
+            globalThis.fetch = originalFetch;
+            nc.dispose();
+        }
     });
 });

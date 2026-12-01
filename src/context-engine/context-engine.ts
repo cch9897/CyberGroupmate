@@ -13,6 +13,7 @@
  */
 
 import type {
+    CommittedSection,
     SectionProvider,
     SectionNode,
     RenderResult,
@@ -47,6 +48,8 @@ export class ContextEngine {
     readonly ledger: ContextLedger;
     /** 注册的 providers（有序，决定渲染顺序） */
     private providers: SectionProvider[] = [];
+    /** cache="static" section 的已提交渲染缓存（随 CommittedSection 生命周期自动失效） */
+    private staticRenderCache = new WeakMap<CommittedSection, string>();
 
     constructor(engineId: string, ledger?: ContextLedger) {
         this.engineId = engineId;
@@ -146,12 +149,21 @@ export class ContextEngine {
         for (const node of tree) {
             if (node.skipped || node.data == null) continue;
 
-            const provider = this.providers.find(p => p.schema.name === node.schema.name);
-            const hash = provider?.hash
-                ? provider.hash(node.data)
-                : this.defaultHash(node.data);
+            const isStatic = node.schema.cache === "static";
+            const provider = isStatic
+                ? this.providers.find(p => p.schema.name === node.schema.name)
+                : undefined;
+            const hash = isStatic
+                ? (provider?.hash ? provider.hash(node.data) : this.defaultHash(node.data))
+                : "";
 
             this.ledger.commit(node.schema.name, node.data, hash, node.scopeKey);
+            if (isStatic) {
+                const committed = this.ledger.getCommitted(node.schema.name, node.scopeKey);
+                if (committed) {
+                    this.staticRenderCache.set(committed, node.fullRendered);
+                }
+            }
         }
         log.debug("committed", {
             engineId: this.engineId,
@@ -210,8 +222,13 @@ export class ContextEngine {
                 break;
         }
 
-        // 3. render：结构化数据 → 自然语言（视图层，一次性）
-        const fullRendered = provider.render(data);
+        // 3. render：结构化数据 → 自然语言（视图层，一次性；未变化的 static section 复用缓存）
+        const cachedRendered = schema.cache === "static" && !changed && committed
+            ? this.staticRenderCache.get(committed)
+            : undefined;
+        const fullRendered = cachedRendered !== undefined
+            ? cachedRendered
+            : provider.render(data);
 
         // 4. 按 history 策略生成历史版本
         let historicalRendered: string | null;
@@ -347,9 +364,7 @@ export class ContextEngine {
                 totalChars,
                 historicalChars,
                 ephemeralChars,
-                estimatedTokens: estimateTokens(
-                    activeNodes.map(n => n.fullRendered).join("")
-                ),
+                estimatedTokens: Math.ceil(totalChars / 2),
             },
         };
     }

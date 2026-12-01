@@ -1,10 +1,7 @@
-import { readFileSync, existsSync, statSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { loadPromptFile } from "../core/prompt-loader.js";
 import type { HarnessNotify } from "./types.js";
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const PROJECT_ROOT = join(__dirname, "..", "..");
 
 /** 做梦回顾文件（本周期 subagent 任务 + 群关系画像），由 manager 启动前重建 */
 export const DREAMING_FILE = "workspace/background-dreaming.md";
@@ -68,7 +65,7 @@ export function buildSystemPrompt(
 
     sections.push(`# 身份\n\n你是「${persona.name}」。\n\n${persona.description}`);
 
-    const dreamingMode = tryRead(join(PROJECT_ROOT, "system-prompts", "harness", "dreaming-mode.md"));
+    const dreamingMode = loadPromptFile("harness/dreaming-mode.md")?.trim();
     if (dreamingMode) {
         sections.push(dreamingMode);
     }
@@ -119,13 +116,5 @@ function fileHasContent(path: string): boolean {
         return existsSync(path) && statSync(path).size > 0;
     } catch {
         return false;
-    }
-}
-
-function tryRead(path: string): string | null {
-    try {
-        return readFileSync(path, "utf-8").trim();
-    } catch {
-        return null;
     }
 }

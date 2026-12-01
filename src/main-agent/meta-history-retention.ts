@@ -20,18 +20,26 @@ export interface MetaHistoryWindowStatus extends ResolvedMetaHistoryBudget {
     willTrimOnNextAppend: boolean;
 }
 
-export function trimMetaSessionHistoryWindow<T extends { content: string }>(history: T[]): void {
+export interface TrimMetaHistoryResult {
+    trimmed: boolean;
+    evictedCount: number;
+}
+
+export function trimMetaSessionHistoryWindow<T extends { content: string; role?: string }>(
+    history: T[],
+): TrimMetaHistoryResult {
     const budget = resolveMetaHistoryBudget();
     let totalChars = history.reduce((sum, message) => sum + normalizedContentLength(message.content), 0);
     const shouldTrimByChars = totalChars > budget.softCharLimit;
     const shouldTrimByCount = history.length > budget.hardMessageLimit;
 
     if (!shouldTrimByChars && !shouldTrimByCount) {
-        return;
+        return { trimmed: false, evictedCount: 0 };
     }
 
     const targetChars = shouldTrimByChars ? budget.trimTargetChars : Number.POSITIVE_INFINITY;
     const targetMessages = shouldTrimByCount ? budget.trimTargetMessages : Number.POSITIVE_INFINITY;
+    let evictedCount = 0;
 
     while (
         history.length > budget.minMessages
@@ -41,8 +49,21 @@ export function trimMetaSessionHistoryWindow<T extends { content: string }>(hist
         if (!removed) {
             break;
         }
+        evictedCount += 1;
         totalChars -= normalizedContentLength(removed.content);
     }
+
+    // 裁剪后丢弃开头残留的孤立 assistant 消息，保证 history[0] 为 user（避免 Anthropic HTTP 400）。
+    // 若历史中完全不含 user 消息（例如纯 assistant 的合成单测），则不清空整个数组。
+    if (evictedCount > 0) {
+        const firstUserIndex = history.findIndex((message) => message.role === "user");
+        if (firstUserIndex > 0) {
+            const orphaned = history.splice(0, firstUserIndex);
+            evictedCount += orphaned.length;
+        }
+    }
+
+    return { trimmed: evictedCount > 0, evictedCount };
 }
 
 export function resolveMetaHistoryBudget(config: AppConfig = loadConfig()): ResolvedMetaHistoryBudget {

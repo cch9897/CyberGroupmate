@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api } from '../lib/api.js';
+  import { activeTab } from '../lib/stores.js';
 
   let status = null;
   let loading = true;
@@ -487,10 +488,33 @@
     return { kind: 'session', label: type.replace('session.', ''), text: '' };
   }
 
+  let prevTabActive = false;
+  $: {
+    const isTabActive = $activeTab === 'background-agent';
+    if (isTabActive && !prevTabActive) {
+      void refresh();
+    }
+    prevTabActive = isTabActive;
+  }
+
   onMount(() => {
-    refresh();
-    const timer = setInterval(refresh, POLL_INTERVAL);
-    return () => clearInterval(timer);
+    if ($activeTab === 'background-agent' && !document.hidden) {
+      void refresh();
+    }
+    const timer = setInterval(() => {
+      if ($activeTab !== 'background-agent' || document.hidden) return;
+      void refresh();
+    }, POLL_INTERVAL);
+    const onVisibilityChange = () => {
+      if (!document.hidden && $activeTab === 'background-agent') {
+        void refresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   });
 </script>
 

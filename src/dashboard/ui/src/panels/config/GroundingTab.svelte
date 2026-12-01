@@ -89,6 +89,18 @@
       placeholder={config.grounding.provider === 'grok' ? 'grok-3-mini-fast' : config.grounding.provider === 'custom' ? '支持联网搜索的模型，如 google/gemini-3-flash-preview' : 'gemini-2.0-flash-lite'}
     />
   </label>
+
+  <label class="cfg-field">
+    <span class="cfg-label">请求超时 (ms)</span>
+    <input
+      type="number"
+      class="input input-xs input-bordered w-full"
+      bind:value={config.grounding.timeoutMs}
+      min="1000"
+      step="1000"
+      placeholder="8000"
+    />
+  </label>
 </div>
 
 <div class="mt-3 p-2 rounded bg-base-200 text-xs opacity-60">

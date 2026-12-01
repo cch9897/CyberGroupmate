@@ -148,14 +148,18 @@ export function createDiscordClientProxy(
                 return null;
             }
             const sent = await env.callHost("discord.send", [channelId, options]);
+            const actualText = sent && typeof sent === "object" && typeof (sent as { polishedText?: unknown }).polishedText === "string"
+                ? (sent as { polishedText: string }).polishedText
+                : text;
             if (text) recordSentIfDedupEnabled(channelId, text);
+            if (actualText && actualText !== text) recordSentIfDedupEnabled(channelId, actualText);
             env.emitOutput(formatDiscordAck("[Discord] send ok", sent));
             env.notifyHost({
                 type: "system.agent_message_sent",
                 scene: "discord",
                 chatId: channelId,
                 messageId: typeof sent === "object" && sent && "id" in sent ? (sent as { id?: unknown }).id : undefined,
-                text: text || "[message]",
+                text: actualText || "[message]",
                 timestamp: Date.now(),
             });
             return sent;
@@ -191,14 +195,18 @@ export function createDiscordClientProxy(
                 return null;
             }
             const sent = await env.callHost("discord.createMessage", [channelId, options]);
+            const actualText = sent && typeof sent === "object" && typeof (sent as { polishedText?: unknown }).polishedText === "string"
+                ? (sent as { polishedText: string }).polishedText
+                : text;
             if (text) recordSentIfDedupEnabled(channelId, text);
+            if (actualText && actualText !== text) recordSentIfDedupEnabled(channelId, actualText);
             env.emitOutput(formatDiscordAck("[Discord] createMessage ok", sent));
             env.notifyHost({
                 type: "system.agent_message_sent",
                 scene: "discord",
                 chatId: channelId,
                 messageId: typeof sent === "object" && sent && "id" in sent ? (sent as { id?: unknown }).id : undefined,
-                text: text || "[message]",
+                text: actualText || "[message]",
                 timestamp: Date.now(),
             });
             return sent;
@@ -235,7 +243,11 @@ export function createDiscordClientProxy(
                 return null;
             }
             const sent = await env.callHost("discord.sendText", [channelId, text, opts]);
+            const actualText = sent && typeof sent === "object" && typeof (sent as { polishedText?: unknown }).polishedText === "string"
+                ? (sent as { polishedText: string }).polishedText
+                : text;
             recordSentIfDedupEnabled(channelId, text);
+            if (actualText !== text) recordSentIfDedupEnabled(channelId, actualText);
             env.emitOutput(formatDiscordAck("[Discord] sendText ok", sent));
             // 发射 agent_message_sent 通知，供 SentMessageCollector 捕获
             env.notifyHost({
@@ -243,7 +255,7 @@ export function createDiscordClientProxy(
                 scene: "discord",
                 chatId: channelId,
                 messageId: typeof sent === "object" && sent && "id" in sent ? (sent as { id?: unknown }).id : undefined,
-                text,
+                text: actualText,
                 replyToMessageId: opts?.replyTo,
                 timestamp: Date.now(),
             });

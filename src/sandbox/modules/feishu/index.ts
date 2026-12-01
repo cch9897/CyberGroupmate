@@ -163,7 +163,8 @@ export function createFeishuClientProxy(
                 });
             };
             const mediaPayload = typeof payload !== "string" && "path" in payload ? payload : undefined;
-            emitSent(ack, typeof payload === "string" || !mediaPayload ? text : "", options?.replyToMessageId, mediaPayload ? {
+            const actualText = typeof raw.polishedText === "string" ? raw.polishedText : text;
+            emitSent(ack, typeof payload === "string" || !mediaPayload ? actualText : "", options?.replyToMessageId, mediaPayload ? {
                 type: mediaPayload.type,
                 fileName: mediaPayload.fileName ?? basename(mediaPayload.path),
             } : undefined);

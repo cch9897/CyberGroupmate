@@ -8,7 +8,7 @@
 
 import { callLLMWithFallback, type ChatMessage } from "./llm.js";
 import { ensureSupportedFormat } from "./vision-processor.js";
-import type { LLMConfig } from "./config.js";
+import { loadConfig, resolveComponentProfiles, resolveComponentTimeout, type AppConfig, type LLMConfig } from "./config.js";
 import type { ImageCatalog, ImageCatalogEntry } from "./image-catalog.js";
 import type { MediaDownloader } from "./media-downloader.js";
 import type { MemoryStoreV2 } from "../memory-v2/index.js";
@@ -17,11 +17,31 @@ import { createLogger } from "./logger.js";
 
 const log = createLogger("sticker-detector");
 
+/**
+ * 解析 sticker-detector 使用的 LLM profile 列表：
+ * llm_routing.sticker_detector → llm_routing.vision → llm_routing.session
+ */
+export function resolveStickerDetectorProfiles(config?: AppConfig): LLMConfig[] {
+    const cfg = config ?? loadConfig();
+    if (cfg.llmRouting.sticker_detector) {
+        return resolveComponentProfiles("sticker_detector", cfg);
+    }
+    if (cfg.llmRouting.vision) {
+        return resolveComponentProfiles("vision", cfg);
+    }
+    return resolveComponentProfiles("session", cfg);
+}
+
 export interface StickerDetectorDeps {
     imageCatalog: ImageCatalog;
     mediaDownloader: MediaDownloader;
     memory: MemoryStoreV2;
-    visionConfigs: LLMConfig[];
+    /** 静态配置的 Vision LLM 列表（兼容旧调用方 / 测试） */
+    visionConfigs?: LLMConfig[];
+    /** 动态解析 Vision LLM 列表（优先于 visionConfigs，支持配置热更新） */
+    getVisionConfigs?: () => LLMConfig[];
+    /** 动态解析 LLM 超时（毫秒） */
+    getTimeoutMs?: () => number | undefined;
     minFrequency?: number;
     newStickerEnabledByDefault?: boolean;
 }
@@ -97,8 +117,18 @@ export class StickerDetector {
             },
         ];
 
-        const response = await callLLMWithFallback(messages, this.deps.visionConfigs, {
+        const visionConfigs = this.deps.getVisionConfigs
+            ? this.deps.getVisionConfigs()
+            : (this.deps.visionConfigs ?? []);
+        if (visionConfigs.length === 0) {
+            log.warn("classifyImage: 未找到可用的 LLM profile，跳过分类", { contentHash: entry.contentHash });
+            return;
+        }
+        const timeoutMs = this.deps.getTimeoutMs ? this.deps.getTimeoutMs() : resolveComponentTimeout("sticker_detector");
+
+        const response = await callLLMWithFallback(messages, visionConfigs, {
             caller: "sticker-detector",
+            timeoutMs,
             // 与 describeImage 同理：这次调用的目的就是看图判断，
             // 图片被降级掉只会得到一份凭空编造的 JSON。
             noVisionDegrade: true,

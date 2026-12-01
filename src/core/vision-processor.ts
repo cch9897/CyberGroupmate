@@ -16,7 +16,7 @@ import { createLogger } from "./logger.js";
 import type { MediaDownloader } from "./media-downloader.js";
 import type { ImageCatalog } from "./image-catalog.js";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { computePerceptualHashes } from "./perceptual-hash.js";
 
 const log = createLogger("vision-processor");
@@ -134,19 +134,29 @@ export async function ensureSupportedFormat(
     if (SUPPORTED_MIME.has(mimeType)) return { buffer, mimeType };
     log.debug("转码不支持的图片格式", { from: mimeType, to: "image/png" });
     try {
-        const { execFileSync } = await import("node:child_process");
-        // ffmpeg: 从 stdin 读取, 输出 png 到 stdout
-        const converted = execFileSync("ffmpeg", [
-            "-hide_banner", "-loglevel", "error",
-            "-f", "image2pipe", "-i", "pipe:0",
-            "-f", "image2", "-c:v", "png",
-            "pipe:1",
-        ], {
-            input: buffer,
-            maxBuffer: 20 * 1024 * 1024, // 20MB
-            timeout: 10000,
+        const { execFile } = await import("node:child_process");
+        // ffmpeg: 异步从 stdin 读取, 输出 png 到 stdout（不阻塞事件循环）
+        const converted = await new Promise<Buffer>((resolve, reject) => {
+            const child = execFile("ffmpeg", [
+                "-hide_banner", "-loglevel", "error",
+                "-f", "image2pipe", "-i", "pipe:0",
+                "-f", "image2", "-c:v", "png",
+                "pipe:1",
+            ], {
+                encoding: "buffer",
+                maxBuffer: 20 * 1024 * 1024, // 20MB
+                timeout: 10000,
+            }, (err, stdout) => {
+                if (err) {
+                    reject(err);
+                    return;
+                }
+                resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
+            });
+            child.stdin?.on("error", () => { /* ignore EPIPE if ffmpeg exits early */ });
+            child.stdin?.end(buffer);
         });
-        return { buffer: Buffer.from(converted), mimeType: "image/png" };
+        return { buffer: converted, mimeType: "image/png" };
     } catch (err) {
         log.warn("ffmpeg 转码失败，使用原始格式", { from: mimeType, error: String(err).slice(0, 200) });
         // 降级：直接使用原始 buffer（多数 Vision API 支持 WebP）
@@ -317,8 +327,37 @@ export function sampleFrameIndexes(totalFrames: number, maxFrames: number): numb
     return picked;
 }
 
-/** 图片描述内存缓存（Path B）: uniqueFileId → description */
+/** 图片描述内存缓存（Path B，LRU 上限）: uniqueFileId → description */
+const PHOTO_DESCRIPTION_CACHE_MAX = 2000;
 const photoDescriptionCache = new Map<string, string>();
+
+function getCachedPhotoDescription(key: string): string | undefined {
+    const cached = photoDescriptionCache.get(key);
+    if (cached === undefined) return undefined;
+    photoDescriptionCache.delete(key);
+    photoDescriptionCache.set(key, cached);
+    return cached;
+}
+
+function setCachedPhotoDescription(key: string, description: string): void {
+    if (photoDescriptionCache.has(key)) {
+        photoDescriptionCache.delete(key);
+    } else if (photoDescriptionCache.size >= PHOTO_DESCRIPTION_CACHE_MAX) {
+        const oldestKey = photoDescriptionCache.keys().next().value;
+        if (oldestKey !== undefined) photoDescriptionCache.delete(oldestKey);
+    }
+    photoDescriptionCache.set(key, description);
+}
+
+/** @internal 仅用于测试与监控：清空图片描述缓存 */
+export function clearPhotoDescriptionCache(): void {
+    photoDescriptionCache.clear();
+}
+
+/** @internal 仅用于测试与监控：读取图片描述缓存大小与上限 */
+export function getPhotoDescriptionCacheStats(): { size: number; max: number } {
+    return { size: photoDescriptionCache.size, max: PHOTO_DESCRIPTION_CACHE_MAX };
+}
 
 // ─── 核心处理函数 ───
 
@@ -385,7 +424,12 @@ export async function processMediaBatch(
         hasMediaDownloader: !!mediaDownloader,
     });
 
-    // ─── 处理 Sticker（并行 + dedup） ───
+    // ─── 处理 Sticker 与 Photo（并行执行 + dedup） ───
+    // 优先使用专用 visionLlmConfigs（通常更轻更快），避免把重型 session 推理模型排在最前面
+    const preferredVisionConfigs = isPathA
+        ? dedupConfigs([...(visionLlmConfigs ?? []), llmConfig])
+        : visionLlmConfigs;
+
     // 按 uniqueFileId 去重：相同贴纸只调用一次 Vision LLM，结果复用到所有同 ID 条目
     const stickerByUniqueId = new Map<string, MediaAttachment[]>();
     for (const sticker of stickers) {
@@ -394,13 +438,14 @@ export async function processMediaBatch(
         group.push(sticker);
         stickerByUniqueId.set(key, group);
     }
-    const stickerTasks = [...stickerByUniqueId.values()].map(async (group) => {
+    const stickerGroups = [...stickerByUniqueId.values()];
+    const stickerTasks = stickerGroups.map(async (group) => {
         const representative = group[0];
         const processed = await processSingleSticker(
             representative,
             config,
             isPathA || isPathB,
-            isPathA ? dedupConfigs([llmConfig, ...(visionLlmConfigs ?? [])]) : visionLlmConfigs,
+            preferredVisionConfigs,
             downloadFn,
             stickerCache,
             mediaDownloader,
@@ -411,70 +456,128 @@ export async function processMediaBatch(
             : { ...processed, index: s.messageIndex },
         );
     });
-    const stickerResultsByGroup = await Promise.all(stickerTasks);
-    for (let groupIndex = 0; groupIndex < stickerResultsByGroup.length; groupIndex++) {
-        const group = [...stickerByUniqueId.values()][groupIndex];
-        const groupResults = stickerResultsByGroup[groupIndex];
-        for (let resultIndex = 0; resultIndex < groupResults.length; resultIndex++) {
-            resultSources.set(groupResults[resultIndex], group[resultIndex]);
-        }
-        results.push(...groupResults);
-    }
 
-    // ─── 处理 Photo（并行） ───
-    // 先分类：前 maxImages 张走路径 A（内联），其余走路径 B（描述）或 C（占位）
-    // 描述结果按 uniqueFileId 缓存，避免重复 vision LLM 调用
+    // ─── 处理 Photo（并行 + 按 uniqueFileId/fileId 去重） ───
+    // 优先把最新的 maxImages 张图片走路径 A（内联），较早的溢出图片走路径 B（描述）或 C（占位）
+    // 描述结果按 uniqueFileId 缓存（LRU），同批次重复图片共享 in-flight 下载与 Vision 描述
     // 路径 B 下载的原始 buffer 暂存（用于后续保存到磁盘）
     const pathBBuffers = new Map<string, { buffer: Buffer; mimeType: string }>();
+    const photoKeyFor = (photo: MediaAttachment): string => photo.uniqueFileId || photo.fileId;
+    const inflightRawDownloads = new Map<string, Promise<Buffer>>();
+    const inflightFormattedPhotos = new Map<string, Promise<{ rawBuffer: Buffer; buffer: Buffer; mimeType: string }>>();
+    const inflightPhotoDescriptions = new Map<string, Promise<string>>();
 
+    const getRawPhotoBuffer = (photo: MediaAttachment): Promise<Buffer> => {
+        const key = photoKeyFor(photo);
+        const existing = inflightRawDownloads.get(key);
+        if (existing) return existing;
+        const promise = downloadMediaWithTimeout(downloadFn!, photo);
+        promise.catch(() => {});
+        inflightRawDownloads.set(key, promise);
+        return promise;
+    };
+
+    const getFormattedPhoto = (photo: MediaAttachment): Promise<{ rawBuffer: Buffer; buffer: Buffer; mimeType: string }> => {
+        const key = photoKeyFor(photo);
+        const existing = inflightFormattedPhotos.get(key);
+        if (existing) return existing;
+        const promise = (async () => {
+            const rawBuffer = await getRawPhotoBuffer(photo);
+            const { buffer, mimeType } = await ensureSupportedFormat(rawBuffer, photo.mimeType ?? "image/jpeg");
+            return { rawBuffer, buffer, mimeType };
+        })();
+        promise.catch(() => {});
+        inflightFormattedPhotos.set(key, promise);
+        return promise;
+    };
+
+    const describeWithCache = (
+        photo: MediaAttachment,
+        visionCfgs: LLMConfig[],
+        preloadedRawBuffer?: Buffer,
+    ): Promise<ProcessedMedia> => {
+        const key = photoKeyFor(photo);
+        // 缓存命中（刷新 LRU 顺序）
+        const cached = getCachedPhotoDescription(key);
+        if (cached) {
+            log.debug("图片描述缓存命中", { uniqueFileId: photo.uniqueFileId });
+            return Promise.resolve({ index: photo.messageIndex, description: cached });
+        }
+
+        let descPromise = inflightPhotoDescriptions.get(key);
+        if (!descPromise) {
+            descPromise = (async () => {
+                let rawBuffer: Buffer;
+                let buffer: Buffer;
+                let mimeType: string;
+                if (preloadedRawBuffer) {
+                    rawBuffer = preloadedRawBuffer;
+                    const formatted = await ensureSupportedFormat(rawBuffer, photo.mimeType ?? "image/jpeg");
+                    buffer = formatted.buffer;
+                    mimeType = formatted.mimeType;
+                } else {
+                    const formatted = await getFormattedPhoto(photo);
+                    rawBuffer = formatted.rawBuffer;
+                    buffer = formatted.buffer;
+                    mimeType = formatted.mimeType;
+                }
+                const desc = await describeImage(buffer, mimeType, visionCfgs);
+                setCachedPhotoDescription(key, desc);
+                // 暂存原始 buffer 供后续保存到磁盘
+                pathBBuffers.set(photo.uniqueFileId, { buffer: rawBuffer, mimeType: photo.mimeType ?? "image/jpeg" });
+                return desc;
+            })();
+            descPromise.catch(() => {});
+            inflightPhotoDescriptions.set(key, descPromise);
+        }
+
+        return descPromise.then((desc) => ({ index: photo.messageIndex, description: desc }));
+    };
+
+    const inlineStartIdx = Math.max(0, photos.length - maxImages);
     const photoTasks: Array<Promise<ProcessedMedia>> = photos.map((photo, i) => {
-        const shouldInline = isPathA && i < maxImages && downloadFn;
+        const shouldInline = isPathA && i >= inlineStartIdx && downloadFn;
         const canDescribe = (isPathA || isPathB) && downloadFn;
 
-        /** 带缓存的图片描述：先查缓存，miss 时下载+LLM 描述并写入缓存 */
-        const describeWithCache = async (visionCfgs: LLMConfig[]): Promise<ProcessedMedia> => {
-            // 缓存命中
-            const cached = photoDescriptionCache.get(photo.uniqueFileId);
-            if (cached) {
-                log.debug("图片描述缓存命中", { uniqueFileId: photo.uniqueFileId });
-                return { index: photo.messageIndex, description: cached };
-            }
-            // 缓存未命中：下载 + 转码 + LLM 描述
-            const rawBuffer = await downloadMediaWithTimeout(downloadFn!, photo);
-            const { buffer, mimeType } = await ensureSupportedFormat(rawBuffer, photo.mimeType ?? "image/jpeg");
-            const desc = await describeImage(buffer, mimeType, visionCfgs);
-            photoDescriptionCache.set(photo.uniqueFileId, desc);
-            // 暂存原始 buffer 供后续保存到磁盘
-            pathBBuffers.set(photo.uniqueFileId, { buffer: rawBuffer, mimeType: photo.mimeType ?? "image/jpeg" });
-            return { index: photo.messageIndex, description: desc };
-        };
-
         if (shouldInline) {
-            // 路径 A: 内联 base64（不缓存，每次需要完整数据）
-            return downloadMediaWithTimeout(downloadFn!, photo)
-                .then(rawBuffer => ensureSupportedFormat(rawBuffer, photo.mimeType ?? "image/jpeg"))
-                .then(({ buffer, mimeType }) => ({
-                    index: photo.messageIndex,
-                    base64Data: buffer.toString("base64"),
-                    mimeType,
-                } as ProcessedMedia))
-                .catch(err => {
-                    log.warn("路径 A 下载/转码失败，降级为描述", { fileId: photo.fileId, error: String(err) });
-                    if (canDescribe) {
-                        const visionCfgs = isPathA ? dedupConfigs([llmConfig, ...(visionLlmConfigs ?? [])]) : visionLlmConfigs!;
-                        return describeWithCache(visionCfgs).catch(err2 => {
+            // 路径 A: 内联 base64（同批次按 uniqueFileId 去重下载与转码）
+            return (async (): Promise<ProcessedMedia> => {
+                let rawBuffer: Buffer;
+                try {
+                    rawBuffer = await getRawPhotoBuffer(photo);
+                } catch (err) {
+                    log.warn("路径 A 下载失败，跳过重复下载", { fileId: photo.fileId, error: String(err) });
+                    // 若已有缓存描述则直接复用，避免无意义的二次下载
+                    const cached = getCachedPhotoDescription(photoKeyFor(photo));
+                    if (cached) {
+                        return { index: photo.messageIndex, description: cached };
+                    }
+                    return { index: photo.messageIndex, description: "[📷 图片（加载失败）]" };
+                }
+
+                try {
+                    const { buffer, mimeType } = await getFormattedPhoto(photo);
+                    return {
+                        index: photo.messageIndex,
+                        base64Data: buffer.toString("base64"),
+                        mimeType,
+                    };
+                } catch (err) {
+                    log.warn("路径 A 转码/内联失败，复用已下载 buffer 降级为描述", { fileId: photo.fileId, error: String(err) });
+                    if (canDescribe && preferredVisionConfigs?.length) {
+                        return describeWithCache(photo, preferredVisionConfigs, rawBuffer).catch(err2 => {
                             log.warn("降级描述也失败", { fileId: photo.fileId, error: String(err2) });
                             return { index: photo.messageIndex, description: "[📷 图片（加载失败）]" } as ProcessedMedia;
                         });
                     }
-                    return { index: photo.messageIndex, description: "[📷 图片（加载失败）]" } as ProcessedMedia;
-                });
+                    return { index: photo.messageIndex, description: "[📷 图片（加载失败）]" };
+                }
+            })();
         }
 
-        if (canDescribe) {
-            // 路径 A 溢出 或 路径 B: 调用 vision LLM 描述（带缓存）
-            const visionCfgs = isPathA ? dedupConfigs([llmConfig, ...(visionLlmConfigs ?? [])]) : visionLlmConfigs!;
-            return describeWithCache(visionCfgs).catch(err => {
+        if (canDescribe && preferredVisionConfigs?.length) {
+            // 路径 A 溢出 或 路径 B: 调用 vision LLM 描述（带缓存 + 同批次去重）
+            return describeWithCache(photo, preferredVisionConfigs).catch(err => {
                 log.warn("Vision 描述失败，使用占位符", { fileId: photo.fileId, error: String(err) });
                 return { index: photo.messageIndex, description: "[📷 图片（加载失败）]" } as ProcessedMedia;
             });
@@ -487,7 +590,18 @@ export async function processMediaBatch(
         } as ProcessedMedia);
     });
 
-    const photoResults = await Promise.all(photoTasks);
+    const [stickerResultsByGroup, photoResults] = await Promise.all([
+        Promise.all(stickerTasks),
+        Promise.all(photoTasks),
+    ]);
+    for (let groupIndex = 0; groupIndex < stickerResultsByGroup.length; groupIndex++) {
+        const group = stickerGroups[groupIndex];
+        const groupResults = stickerResultsByGroup[groupIndex];
+        for (let resultIndex = 0; resultIndex < groupResults.length; resultIndex++) {
+            resultSources.set(groupResults[resultIndex], group[resultIndex]);
+        }
+        results.push(...groupResults);
+    }
     for (let i = 0; i < photoResults.length; i++) {
         resultSources.set(photoResults[i], photos[i]);
     }
@@ -547,7 +661,7 @@ export async function processMediaBatch(
                 rawBuffer = pathBBuffers.get(att.uniqueFileId)!.buffer;
             } else if (pm.filePath) {
                 try {
-                    rawBuffer = readFileSync(pm.filePath);
+                    rawBuffer = await readFile(pm.filePath);
                 } catch { /* ignore */ }
             }
             if (!rawBuffer) continue;
@@ -593,7 +707,8 @@ export async function processMediaBatch(
             );
         }
         if (hashPromises.length > 0) {
-            await Promise.allSettled(hashPromises);
+            // 真正异步后台完成 pHash/dHash 入库，不阻塞主回复链路
+            void Promise.allSettled(hashPromises);
         }
     }
 
@@ -756,8 +871,15 @@ async function processSingleSticker(
         }
     }
 
+    // QQ 内置表情 face:<id> 与无直链的商城表情 mface:<pkg>_<id> 没有可下载图片字节：
+    // face 已在正文中按位置渲染为 [🎭 QQ表情:xxx]，此处返回空结果避免无谓下载报错和末尾重复标签。
+    if (sticker.fileId.startsWith("face:")) {
+        return { index: sticker.messageIndex };
+    }
+    const nonDownloadableMface = sticker.fileId.startsWith("mface:") && !sticker.url;
+
     // Fall back before downloading when vision is unavailable or explicitly disabled.
-    if (mode === "emoji_only" || animatedDisabled || !hasVision || !downloadFn || !visionLlmConfigs?.length) {
+    if (mode === "emoji_only" || animatedDisabled || nonDownloadableMface || !hasVision || !downloadFn || !visionLlmConfigs?.length) {
         if (animatedDisabled) {
             log.debug("动态贴纸 vision 识别已禁用，降级为 emoji", { uniqueFileId: sticker.uniqueFileId, mimeType: sticker.mimeType });
         }
@@ -880,9 +1002,11 @@ export async function describeImage(
 
     // noVisionDegrade：视觉描述的整个目的就是看图。剥掉图片只会得到一段
     // 凭空编造的描述；同时这也是「降级 → describeImage → 再降级」的递归护栏。
+    // 视觉描述不需要深度推理，关闭 thinking 显著降低延迟。
     const response = await callLLMWithFallback(messages, visionConfigs, {
         caller: "vision",
         timeoutMs: resolveComponentTimeout("vision"),
+        thinkingLevel: "none",
         noVisionDegrade: true,
     });
     const collapseNewlines = !trimmedPrompt;
@@ -926,6 +1050,8 @@ async function describeSticker(
 
     const response = await callLLMWithFallback(messages, visionConfigs, {
         caller: "vision",
+        timeoutMs: resolveComponentTimeout("vision"),
+        thinkingLevel: "none",
         noVisionDegrade: true,
     });
     const raw = response.content.trim();

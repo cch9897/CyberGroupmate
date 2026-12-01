@@ -90,6 +90,7 @@
   const ROUTING_COMPONENTS = [
     { key: "meta", label: "Meta-CodeAct", desc: "跨群编排与任务分派" },
     { key: "session", label: "CodeAct 交互", desc: "生成回复内容" },
+    { key: "polisher", label: "最终输出润色", desc: "发前去 AI 味口语润色（建议用轻量非推理模型）" },
     { key: "recording_cluster", label: "话题聚类", desc: "消息→话题分组" },
     { key: "recording_triage", label: "话题 Triage", desc: "摘要 + 介入判断" },
     { key: "post_task_followup", label: "Post-task Follow-up", desc: "窗口内 5 秒追问判定" },
@@ -97,6 +98,7 @@
     { key: "compact", label: "上下文压缩", desc: "对话历史摘要" },
     { key: "memory", label: "记忆检索", desc: "Deep recall" },
     { key: "vision", label: "视觉描述", desc: "图片/贴纸描述" },
+    { key: "sticker_detector", label: "表情包检测", desc: "异步判定高频图片是否为表情包（未配时回退 vision）" },
   ];
 
   $: if ($activeTab === "config" && !config) loadConfigData();
@@ -128,6 +130,17 @@
         config.subagent.deduplicateSentMessages = true;
       }
       if (config.subagent.postTaskWindowMs == null) config.subagent.postTaskWindowMs = 120000;
+      if (config.subagent.directFastPath == null) config.subagent.directFastPath = true;
+      if (config.subagent.directFastPathDebounceMs == null) config.subagent.directFastPathDebounceMs = 1000;
+      if (!config.outputPolisher) {
+        config.outputPolisher = {
+          enabled: false,
+          minChars: 4,
+          skipCodeBlocks: true,
+          contextMessages: 6,
+          disableThinking: true,
+        };
+      }
       if (!config.subagent.metaHistory) config.subagent.metaHistory = {};
       if (!config.subagent.baseSkills) config.subagent.baseSkills = [
         "runtime", "fs", "skills", "mcp", "cron", "todo", "memory", "dispatch", "vision", "shell",

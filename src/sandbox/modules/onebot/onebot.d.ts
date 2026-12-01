@@ -84,11 +84,25 @@ declare const onebot: {
     useSystemUtilities(): Promise<string>;
 
     /**
-     * 根据 OneBot 消息 ID 获取消息详情。
+     * 根据 OneBot 消息 ID 获取消息详情（在别人回复或提及某条不在上下文中的消息时，用于爬楼获取原消息内容与发送者）。
      * @example
      * const msg = await onebot.getMessage(794582600);
      */
     getMessage(messageId: string | number): Promise<OneBotRawMessage>;
+
+    /**
+     * 拉取指定群聊或私聊的最近历史消息（自动标准化 text、mentions、replyToMessageId 与 mediaInfo）。
+     * @example
+     * const msgs = await onebot.getHistory(chatId, 20);
+     */
+    getHistory(chatId: string | number, count?: number): Promise<OneBotRawMessage[]>;
+
+    /**
+     * 根据合并转发 ID（forward 段的 id 或 resid）展开获取合并转发聊天记录详情。
+     * @example
+     * const fwd = await onebot.getForwardMessage("7382910");
+     */
+    getForwardMessage(forwardId: string | number): Promise<{ id: string; text: string; messages: OneBotRawMessage[] }>;
 
     /**
      * 调用 OneBot/NapCat 原生 action，参数保持平台原始 params 对象。
@@ -217,7 +231,7 @@ declare const onebot: {
     sendFace(chatId: string | number, faceId: string | number, opts?: { replyTo?: string | number; text?: string }): Promise<OneBotMessageAck | null>;
 
     /**
-     * OneBot 无 typing 指示，此方法为 no-op。
+     * 触发输入中状态：私聊会向对方显示“正在输入…”（NapCat `set_input_status`），群聊无此协议能力故静默忽略。
      */
     sendTyping(chatId: string | number): Promise<void>;
 
@@ -230,18 +244,19 @@ declare const onebot: {
 
     /**
      * 给一条消息添加表情回应（NapCat `set_msg_emoji_like`）。
-     * emoji 通常为 QQ face id 字符串（如 "128077" 表示 👍）。
+     * emoji 支持 QQ 系统表情 ID（如 "76" 赞）或十进制 Unicode 码点字符串（如 "128077" 表示 👍）。
      * @example
      * await onebot.sendReaction(chatId, messageId, "128077");
      */
     sendReaction(chatId: string | number, messageId: string | number, emoji: string | number): Promise<unknown>;
 
     /**
-     * 群聊戳一戳（NapCat `group_poke`）。仅群聊支持。
+     * 戳一戳（群聊走 `group_poke`，私聊走 `friend_poke`；私聊可省略 userId 默认戳对端）。
      * @example
-     * await onebot.pokeUser(groupChatId, userId);
+     * await onebot.pokeUser(groupChatId, "123456");
+     * await onebot.pokeUser(privateChatId);
      */
-    pokeUser(chatId: string | number, userId: string | number): Promise<unknown>;
+    pokeUser(chatId: string | number, userId?: string | number): Promise<unknown>;
 
     /**
      * 获取群成员列表（NapCat `get_group_member_list`）。仅群聊。

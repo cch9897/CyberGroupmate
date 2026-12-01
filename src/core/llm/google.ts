@@ -52,13 +52,14 @@ function convertMessages(messages: ChatMessage[]): {
     contents: Content[];
     systemInstruction?: string;
 } {
-    let systemInstruction: string | undefined;
+    const systemParts: string[] = [];
     const contents: Content[] = [];
 
     for (const msg of messages) {
         if (msg.role === "system") {
-            // 取最后一条 system 消息
-            systemInstruction = msg.content;
+            if (msg.content) {
+                systemParts.push(msg.content);
+            }
             continue;
         }
 
@@ -72,12 +73,12 @@ function convertMessages(messages: ChatMessage[]): {
         // 图片 parts（支持 base64 和 URL）
         if (msg.imageParts && msg.imageParts.length > 0 && msg.role === "user") {
             for (const img of msg.imageParts) {
-                const dataMatch = img.url.match(/^data:([^;]+);base64,(.+)$/);
+                const dataMatch = img.url.match(/^data:([^;]+);base64,(.+)$/s);
                 if (dataMatch) {
                     parts.push({
                         inlineData: {
                             mimeType: dataMatch[1],
-                            data: dataMatch[2],
+                            data: dataMatch[2].replace(/\s+/g, ""),
                         },
                     });
                 } else {
@@ -98,6 +99,7 @@ function convertMessages(messages: ChatMessage[]): {
         });
     }
 
+    const systemInstruction = systemParts.length > 0 ? systemParts.join("\n\n") : undefined;
     return { contents, systemInstruction };
 }
 

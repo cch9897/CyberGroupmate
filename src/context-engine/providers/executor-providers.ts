@@ -31,6 +31,7 @@ export interface ExecutorResolveContext extends ResolveContext {
         confidence: number;
     }>;
     toneGuidance?: string;
+    todosText?: string;
     topicSummary?: string;
     personContext?: string;
     memoryContext?: string;
@@ -460,6 +461,26 @@ export const executorHeaderProvider: SectionProvider<{
     },
 };
 
+// ═══ 1b. Group Todos ═══
+
+/** 当前群 Todo — ephemeral（从 system prompt 移出以避免动态 Todo 击穿 Prompt Cache） */
+export const executorTodosProvider: SectionProvider<string> = {
+    schema: {
+        name: "executor.todos",
+        label: "当前群 Todo",
+        source: "memory.todos",
+        cache: "volatile",
+        history: "ephemeral",
+    },
+    resolve(ctx: ExecutorResolveContext) {
+        const text = ctx.todosText?.trim();
+        return text || null;
+    },
+    render(data) {
+        return `## 当前群 Todo\n${data}`;
+    },
+};
+
 // ═══ 2. Decisions + Tone ═══
 
 /** 回复决策 + 语气指导 — persistent */
@@ -791,6 +812,7 @@ export function getExecutorTaskProviders(): SectionProvider[] {
     return [
         executorSessionDigestsProvider,
         executorHeaderProvider,
+        executorTodosProvider,
         executorTopicSummaryProvider,
         executorPersonContextProvider,
         executorMemoryContextProvider,

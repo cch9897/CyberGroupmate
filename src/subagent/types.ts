@@ -288,6 +288,9 @@ export interface PostTaskReactionMessage {
     isDirectAttention?: boolean;
     directReason?: string;
     replyToMessageId?: string;
+    replyTo?: string;
+    replyToUserId?: string;
+    replyToText?: string;
     mediaType?: string;
     mediaInfo?: string;
 }

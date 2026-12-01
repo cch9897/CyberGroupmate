@@ -396,9 +396,10 @@ describe("Feishu sandbox API boundary", () => {
         for (const term of ["feishu:oc_x", "om_x", "replyToMessageId", "replyInThread", "mentions", "sendMedia", "photo", "document", "audio", "video", "10 MiB", "30 MiB", "markdown", "callApi", "getHistory", "sendSticker", "sendTemplateCard", "streamCardText", "forwardedMessages", "card.action.trigger", "additionalMessages", "captionError", "readUsers"]) {
             assert.ok(guidance.includes(term), term);
         }
-        for (const platform of ["telegram", "discord", "onebot"]) {
+        for (const platform of ["telegram", "discord"]) {
             assert.equal(getPlatformExecutionGuidance(platform), "");
         }
+        assert.equal(getPlatformExecutionGuidance("onebot").includes("feishu"), false);
     });
 
     it("extracts all Feishu interface methods for generated docs", async () => {

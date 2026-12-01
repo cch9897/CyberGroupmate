@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { connectWS } from './lib/ws.js';
   import { api } from './lib/api.js';
-  import { appState, activeTab, topicDetailId, messages } from './lib/stores.js';
+  import { appState, activeTab, topicDetailId, messages, wsStatus } from './lib/stores.js';
   import Navbar from './components/Navbar.svelte';
   import StatsBar from './components/StatsBar.svelte';
   import TabNav from './components/TabNav.svelte';
@@ -27,7 +27,36 @@
   import EnqueueModal from './panels/EnqueueModal.svelte';
   import MemoryEditModal from './panels/MemoryEditModal.svelte';
 
-  let refreshTimer;
+  const OVERVIEW_POLL_WS_CONNECTED_MS = 15000;
+  const OVERVIEW_POLL_WS_DISCONNECTED_MS = 5000;
+
+  let refreshTimer = null;
+  let currentWsStatus = 'disconnected';
+  let destroyed = false;
+
+  async function fetchOverview() {
+    if (document.hidden) return;
+    try {
+      const snapshot = await api('/overview');
+      appState.set(snapshot);
+    } catch { /* ignore */ }
+  }
+
+  function schedulePeriodicRefresh() {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    if (destroyed || document.hidden) return;
+    const delay = currentWsStatus === 'connected'
+      ? OVERVIEW_POLL_WS_CONNECTED_MS
+      : OVERVIEW_POLL_WS_DISCONNECTED_MS;
+    refreshTimer = setTimeout(async () => {
+      refreshTimer = null;
+      await fetchOverview();
+      schedulePeriodicRefresh();
+    }, delay);
+  }
 
   onMount(() => {
     // Auto theme
@@ -36,22 +65,37 @@
     applyTheme(mq);
     mq.addEventListener('change', applyTheme);
 
+    function onVisibilityChange() {
+      if (document.hidden) {
+        if (refreshTimer) {
+          clearTimeout(refreshTimer);
+          refreshTimer = null;
+        }
+      } else {
+        void fetchOverview().then(() => schedulePeriodicRefresh());
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const unsubscribeWs = wsStatus.subscribe((status) => {
+      currentWsStatus = status;
+      schedulePeriodicRefresh();
+    });
+
     connectWS();
-    startPeriodicRefresh();
+    schedulePeriodicRefresh();
 
     return () => {
-      if (refreshTimer) clearInterval(refreshTimer);
+      destroyed = true;
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      unsubscribeWs();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      mq.removeEventListener('change', applyTheme);
     };
   });
-
-  function startPeriodicRefresh() {
-    refreshTimer = setInterval(async () => {
-      try {
-        const snapshot = await api('/overview');
-        appState.set(snapshot);
-      } catch { /* ignore */ }
-    }, 5000);
-  }
 </script>
 
 <div class="bg-base-300 min-h-screen">

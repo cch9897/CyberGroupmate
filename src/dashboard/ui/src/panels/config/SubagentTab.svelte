@@ -67,6 +67,31 @@
       <span class="text-xs opacity-50 mt-1">Subagent 发言后等待群聊发酵，并在窗口内接管 L0 追问。</span></label
     >
     <label class="cfg-field"
+      ><span class="cfg-label">直接提及快速通路 (Direct Fast-Path)</span>
+      <input
+        type="checkbox"
+        class="toggle toggle-xs toggle-primary"
+        checked={config.subagent.directFastPath !== false}
+        on:change={(e) => {
+          config.subagent.directFastPath = e.target.checked;
+          config = config;
+        }}
+      />
+      <span class="text-xs opacity-50 mt-1">开启后，DM / @ / 名字提及 / 回复 bot 将跳过 Meta 直达 Subagent，大幅降低响应延迟。默认开启。</span></label
+    >
+    <label class="cfg-field"
+      ><span class="cfg-label">快速通路合并防抖 (ms)</span>
+      <input
+        type="number"
+        class="input input-xs input-bordered w-full"
+        bind:value={config.subagent.directFastPathDebounceMs}
+        min="0"
+        step="100"
+        placeholder="1000"
+      />
+      <span class="text-xs opacity-50 mt-1">直达 Subagent 前短暂等待以合并同一用户的连续刷屏消息（默认 1000ms，0 为立即派发）。</span></label
+    >
+    <label class="cfg-field"
       ><span class="cfg-label">限制写入到绑定 Chat</span>
       <input
         type="checkbox"
@@ -271,4 +296,92 @@
       <i class="fa-solid fa-rotate-left"></i>
     </button>
   </div>
+  {#if config.outputPolisher}
+    <div class="divider text-xs opacity-50 my-3"><i class="fa-solid fa-wand-magic-sparkles mr-1"></i>最终输出文字润色模型 (去 AI 味)</div>
+    <p class="text-xs opacity-40 mb-2">
+      在文本消息发往平台前，调用「组件路由 → polisher」指定的轻量模型按人设与近期群聊语境润色措辞。超时或异常时自动回退原文。提示词可在「System Prompts → polisher/output-polish.md」编辑。
+    </p>
+    <div class="cfg-grid-2">
+      <label class="cfg-field">
+        <span class="cfg-label">启用最终输出润色</span>
+        <div class="flex items-center gap-2 mt-0.5">
+          <input
+            type="checkbox"
+            class="toggle toggle-xs toggle-primary"
+            checked={config.outputPolisher.enabled === true}
+            on:change={(e) => {
+              config.outputPolisher.enabled = e.target.checked;
+              config = config;
+            }}
+          />
+          <span class="text-xs {config.outputPolisher.enabled ? 'text-success' : 'opacity-50'}">
+            {config.outputPolisher.enabled ? "已启用" : "已关闭"}
+          </span>
+        </div>
+        <span class="text-xs opacity-50 mt-1">关闭后消息直接原样发送（保留组件路由中的 <code>polisher</code> 配置，随时可重新打开）。</span>
+      </label>
+      <label class="cfg-field" class:opacity-50={!config.outputPolisher.enabled}>
+        <span class="cfg-label">强制关闭 Thinking</span>
+        <input
+          type="checkbox"
+          class="toggle toggle-xs"
+          checked={config.outputPolisher.disableThinking !== false}
+          on:change={(e) => {
+            config.outputPolisher.disableThinking = e.target.checked;
+            config = config;
+          }}
+        />
+        <span class="text-xs opacity-50 mt-1">强烈建议开启，避免润色步骤触发长思维链拖慢回复。</span>
+      </label>
+      <label class="cfg-field" class:opacity-50={!config.outputPolisher.enabled}>
+        <span class="cfg-label">跳过代码块与 JSON</span>
+        <input
+          type="checkbox"
+          class="toggle toggle-xs"
+          checked={config.outputPolisher.skipCodeBlocks !== false}
+          on:change={(e) => {
+            config.outputPolisher.skipCodeBlocks = e.target.checked;
+            config = config;
+          }}
+        />
+        <span class="text-xs opacity-50 mt-1">包含代码块或 JSON 载荷的消息直接原样发出，避免破坏格式。</span>
+      </label>
+      <label class="cfg-field" class:opacity-50={!config.outputPolisher.enabled}>
+        <span class="cfg-label">最短润色字数</span>
+        <input
+          type="number"
+          class="input input-xs input-bordered w-full"
+          bind:value={config.outputPolisher.minChars}
+          min="0"
+          placeholder="4"
+        />
+        <span class="text-xs opacity-50 mt-1">低于此字数的极短消息（如“好”“？”）直接跳过润色。</span>
+      </label>
+      <label class="cfg-field" class:opacity-50={!config.outputPolisher.enabled}>
+        <span class="cfg-label">附带上下文条数</span>
+        <input
+          type="number"
+          class="input input-xs input-bordered w-full"
+          bind:value={config.outputPolisher.contextMessages}
+          min="0"
+          max="20"
+          placeholder="6"
+        />
+        <span class="text-xs opacity-50 mt-1">参考最近 N 条聊天记录以匹配当前群聊语境与语气。</span>
+      </label>
+    </div>
+    <label class="cfg-field mt-2" class:opacity-50={!config.outputPolisher.enabled}>
+      <span class="cfg-label">额外润色要求（可选）</span>
+      <textarea
+        class="textarea textarea-xs textarea-bordered w-full"
+        rows="2"
+        value={config.outputPolisher.customPrompt ?? ""}
+        on:input={(e) => {
+          config.outputPolisher.customPrompt = e.target.value || undefined;
+          config = config;
+        }}
+        placeholder="例如：说话更口语简短、尽量少用标点、不要出现书面语..."
+      ></textarea>
+    </label>
+  {/if}
 {/if}

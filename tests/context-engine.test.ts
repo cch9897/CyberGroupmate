@@ -618,15 +618,32 @@ describe("Regression: prompt-renderer.ts 已删除", () => {
 // ═══ 10. Executor Providers ═══
 
 describe("Executor Providers", () => {
-    it("getExecutorTaskProviders 返回 11 个 provider", () => {
+    it("getExecutorTaskProviders 返回 12 个 provider", () => {
         const providers = getExecutorTaskProviders();
-        assert.equal(providers.length, 11);
+        assert.equal(providers.length, 12);
         const names = providers.map(p => p.schema.name);
         assert.ok(names.includes("executor.header"));
+        assert.ok(names.includes("executor.todos"));
         assert.ok(names.includes("executor.decisions"));
         assert.ok(names.includes("executor.quotedContext"));
         assert.ok(names.includes("executor.targetMessages"));
         assert.ok(names.includes("executor.footer"));
+    });
+
+    it("todos provider 将动态 Todo 渲染到 ephemeral task prompt 而非 system prompt", () => {
+        const providers = getExecutorTaskProviders();
+        const todosProvider = providers.find(p => p.schema.name === "executor.todos");
+        assert.ok(todosProvider);
+        assert.equal(todosProvider.schema.history, "ephemeral");
+        assert.equal(todosProvider.resolve({ chatId: "c1", taskId: "t1", decisions: [] }), null);
+        const resolved = todosProvider.resolve({
+            chatId: "c1",
+            taskId: "t1",
+            decisions: [],
+            todosText: "- 群规: 视频统一转 mp3",
+        });
+        assert.equal(resolved, "- 群规: 视频统一转 mp3");
+        assert.match(todosProvider.render(resolved!), /## 当前群 Todo\n- 群规: 视频统一转 mp3/);
     });
 
     it("header provider 渲染包含 taskId 和 chatId", () => {
@@ -881,7 +898,7 @@ describe("Executor Providers", () => {
 
         const result = engine.render(ctx);
         // 全部注册 provider 都进入 manifest，未命中的 section 标记 skipped。
-        assert.ok(result.manifest.sections.length === 11, `应有 11 个 section，实际: ${result.manifest.sections.length}`);
+        assert.ok(result.manifest.sections.length === 12, `应有 12 个 section，实际: ${result.manifest.sections.length}`);
         assert.ok(result.manifest.summary.activeSections >= 3, `active sections >= 3`);
     });
 });

@@ -93,6 +93,8 @@ export interface DispatchApiDeps {
     accumulator: AttentionAccumulator;
     onTaskDispatched?: (task: CodeActReplyTask) => void | Promise<void>;
     groundingConfig?: GroundingConfig;
+    /** 动态读取最新 grounding 配置，确保 Dashboard 热重载关闭/修改 grounding 后立即生效 */
+    getGroundingConfig?: () => GroundingConfig | undefined;
     groundingRunner?: (
         config: GroundingConfig,
         messagesText: string,
@@ -305,12 +307,13 @@ async function maybeRunGrounding(
     deps: DispatchApiDeps,
     contentDirection: string,
 ): Promise<string | undefined> {
-    if (!deps.groundingConfig?.apiKey || deps.groundingConfig?.enabled === false) {
+    const groundingConfig = deps.getGroundingConfig ? deps.getGroundingConfig() : deps.groundingConfig;
+    if (!groundingConfig?.apiKey || groundingConfig?.enabled === false) {
         return undefined;
     }
 
     const runner = deps.groundingRunner ?? runParallelGrounding;
-    return runner(deps.groundingConfig, contentDirection);
+    return runner(groundingConfig, contentDirection);
 }
 
 async function buildDispatchContext(

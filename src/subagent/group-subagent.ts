@@ -85,6 +85,9 @@ export class GroupSubagent extends EventEmitter {
     /** CodeActExecutor 预留接口（S3 实现后注入） */
     codeActExecutor: unknown = null;
 
+    /** 已完成任务 ID 集合上限 */
+    private static readonly MAX_COMPLETED_TASK_IDS = 1000;
+
     /** 已完成任务 ID 集合（用于状态追踪） */
     private completedTaskIds = new Set<string>();
 
@@ -230,7 +233,15 @@ export class GroupSubagent extends EventEmitter {
      * 标记任务已完成（主循环 Phase 1 回调处理时调用）
      */
     markTaskComplete(taskId: string): void {
+        if (this.completedTaskIds.has(taskId)) {
+            this.completedTaskIds.delete(taskId);
+        }
         this.completedTaskIds.add(taskId);
+        while (this.completedTaskIds.size > GroupSubagent.MAX_COMPLETED_TASK_IDS) {
+            const oldest = this.completedTaskIds.values().next().value;
+            if (oldest === undefined) break;
+            this.completedTaskIds.delete(oldest);
+        }
         log.debug("markTaskComplete", { chatId: this.chatId, taskId });
     }
 

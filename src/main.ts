@@ -67,7 +67,9 @@ import { evaluateStickiness, createStickiness, updateStickiness } from "./subage
 import { matchesCron } from "./core/cron-matcher.js";
 import { autoReconnect as autoReconnectMcp, initMcpBridge, mcpBridge } from "./sandbox/modules/mcp-bridge/index.js";
 import { CodeActExecutor, refreshModuleRegistryCache } from "./subagent/code-act-executor.js";
+import { DirectAddressFastPath } from "./subagent/direct-address-fast-path.js";
 import { PostTaskWindowManager, buildDispatchedRecordForPostTaskDirect } from "./subagent/post-task-window.js";
+import { resetGroundingBackoff } from "./main-agent/grounding-util.js";
 import {
     buildDispatchedRecordForShellWakeDirect,
     buildShellWakeDirectTask,
@@ -485,6 +487,43 @@ async function main(): Promise<void> {
             sharedMediaDownloader,
             appConfig.persona?.name ?? "赛博群友",
             stickerSendPolicy,
+            {
+                hasMessage: (chatId, messageId) => memory.getMessageById(chatId, messageId) !== null,
+                getMessageMeta: (chatId, messageId) => {
+                    const msg = memory.getMessageById(chatId, messageId);
+                    if (!msg) return null;
+                    return {
+                        userId: msg.userId,
+                        displayName: msg.displayName,
+                        text: msg.text,
+                        mediaType: msg.mediaType ?? undefined,
+                        mediaInfo: msg.mediaInfo ?? undefined,
+                    };
+                },
+                onFetchedMessage: (entry) => {
+                    try {
+                        const blocked = shouldDropInbound(loadConfig().chatFilter, {
+                            chatId: entry.chatId,
+                            userId: entry.userId,
+                        });
+                        memory.storeMessageBatch([{
+                            messageId: entry.messageId,
+                            chatId: entry.chatId,
+                            userId: entry.userId,
+                            displayName: entry.displayName,
+                            text: entry.text,
+                            mentions: entry.mentions,
+                            replyToMessageId: entry.replyToMessageId,
+                            timestamp: entry.timestamp,
+                            mediaType: entry.mediaType,
+                            mediaInfo: entry.mediaInfo,
+                            accessControlBlocked: blocked,
+                        }]);
+                    } catch (err) {
+                        log.debug("回填被回复历史消息落盘失败", { chatId: entry.chatId, messageId: entry.messageId, error: String(err) });
+                    }
+                },
+            },
         );
         adapters.push(onebotAdapter);
     }
@@ -508,6 +547,7 @@ async function main(): Promise<void> {
     let accumulator: AttentionAccumulator;
     let backfillCoordinator: BackfillCoordinator | null = null;
     let postTaskWindows: PostTaskWindowManager | null = null;
+    let directFastPath: DirectAddressFastPath | null = null;
     const subagentManager = new SubagentManager({
         observerConfig: {
             engagementWindowMs: 5 * 60 * 1000,
@@ -599,7 +639,7 @@ async function main(): Promise<void> {
         list: (options) => memory.listSessionDigests({ limit: options?.limit ?? 30 }),
     });
     accumulator = new AttentionAccumulator(globalState, {
-        windowMs: appConfig.subagent?.pollInterval ?? 5000,
+        windowMs: Math.min(appConfig.subagent?.pollInterval ?? 5000, 1500),
     });
     accumulator.restoreSignalPool();
     postTaskWindows = new PostTaskWindowManager({
@@ -626,6 +666,17 @@ async function main(): Promise<void> {
             mediaInfo: message.mediaInfo ?? undefined,
         })),
         stickerDescriptionLookup: memory,
+        replyLookup: (chatId, messageId) => {
+            const orig = memory.getMessageById(chatId, messageId);
+            if (!orig) return null;
+            return {
+                sender: orig.displayName || orig.userId || undefined,
+                userId: orig.userId,
+                text: orig.text,
+                mediaType: orig.mediaType ?? undefined,
+                mediaInfo: orig.mediaInfo ?? undefined,
+            };
+        },
         downloadFnProvider: (chatId) => buildDownloadFn(chatId),
         mediaDownloader: sharedMediaDownloader,
         imageCatalog,
@@ -859,13 +910,29 @@ async function main(): Promise<void> {
         const messageText = String(event.text ?? event.message ?? "").toLowerCase();
         const hasNameMention = mentionKeywords.length > 0 && mentionKeywords.some(kw => messageText.includes(kw));
         const isReplyToAgentInPostTaskWindow = !isBackfilled && postTaskWindows.isReplyToWindowSentMessage(chatId, event);
+        const isReplyToAgentStored = (() => {
+            if ((event as Record<string, unknown>).repliedToAgent === true) return true;
+            const replyId = event.replyToMessageId != null ? String(event.replyToMessageId).trim() : "";
+            if (!replyId) return false;
+            try {
+                const orig = memory.getMessageById(chatId, replyId);
+                if (!orig) return false;
+                const agentPersonaName = loadConfig().persona?.name ?? "agent";
+                const selfOneBotUid = appConfig.onebot?.selfId ? `onebot:${String(appConfig.onebot.selfId)}` : "";
+                return orig.userId === agentPersonaName
+                    || orig.userId === "agent"
+                    || (selfOneBotUid.length > 0 && orig.userId === selfOneBotUid);
+            } catch {
+                return false;
+            }
+        })();
         const directReason = isDM
             ? "DM"
             : isMention
                 ? "@mention"
                 : hasNameMention
                     ? "name-mention"
-                    : isReplyToAgentInPostTaskWindow
+                    : (isReplyToAgentInPostTaskWindow || isReplyToAgentStored)
                         ? "reply-to-agent"
                         : "";
         const isDirectAttention = directReason.length > 0;
@@ -889,10 +956,15 @@ async function main(): Promise<void> {
         postTaskWindows.recordMessage(chatId, event, { isDirectAttention, directReason: directReason || undefined });
 
         if (isDirectAttention) {
+            const directFastPathEnabled = loadConfig().subagent?.directFastPath !== false;
             const handledByPostTaskWindow = executorProcessing
                 ? postTaskWindows.hasActiveWindow(chatId)
                 : postTaskWindows.tryForwardDirectMessage(chatId, event, directReason);
-            if (!handledByPostTaskWindow) {
+            const handledByDirectFastPath = !handledByPostTaskWindow
+                && !executorProcessing
+                && directFastPathEnabled
+                && Boolean(directFastPath?.schedule(chatId, event, directReason));
+            if (!handledByPostTaskWindow && !handledByDirectFastPath) {
                 const entry = sub.buildQueueEntry("DIRECT_ADDRESS");
                 accumulator.ingest(0, createDirectAddressItem(chatId, {
                     reason: directReason,
@@ -907,6 +979,7 @@ async function main(): Promise<void> {
                 chatId,
                 reason: directReason,
                 handledByPostTaskWindow,
+                handledByDirectFastPath,
                 engagement: sub.observer.getEngagementScore(),
             });
 
@@ -949,6 +1022,9 @@ async function main(): Promise<void> {
                 isDirectAttention,
                 directReason: directReason || undefined,
                 replyToMessageId: event.replyToMessageId != null ? String(event.replyToMessageId) : undefined,
+                replyTo: typeof (event as any).replyTo === "string" ? (event as any).replyTo : undefined,
+                replyToUserId: typeof (event as any).replyToUserId === "string" ? (event as any).replyToUserId : undefined,
+                replyToText: typeof (event as any).replyToText === "string" ? (event as any).replyToText : undefined,
                 mediaType: (event as any).mediaInfo?.type ?? undefined,
                 mediaInfo: (event as any).mediaInfo ? JSON.stringify((event as any).mediaInfo) : undefined,
             });
@@ -1098,6 +1174,8 @@ async function main(): Promise<void> {
         };
     };
 
+    const postSessionFlushTimers = new Set<NodeJS.Timeout>();
+
     function initializeCodeActExecutor(executor: CodeActExecutor, chatId: string): void {
         const currentConfig = loadConfig();
         const persona = currentConfig.persona;
@@ -1113,7 +1191,9 @@ async function main(): Promise<void> {
         executor.setCallbackHandler((cb) => {
             postTaskWindows?.handleCallback(cb);
 
-            setTimeout(() => {
+            const flushTimer = setTimeout(() => {
+                postSessionFlushTimers.delete(flushTimer);
+                if (shuttingDown) return;
                 try {
                     const sub = subagentManager.get(cb.chatId);
                     if (sub?.recordingPipeline) {
@@ -1123,6 +1203,8 @@ async function main(): Promise<void> {
                     log.debug("post-session flush failed", { chatId: cb.chatId, error: String(error) });
                 }
             }, 60_000);
+            if (flushTimer.unref) flushTimer.unref();
+            postSessionFlushTimers.add(flushTimer);
         });
         executor.setPendingMessageDrainHandler((messages, source) => {
             postTaskWindows?.markMessagesInjected(
@@ -1169,6 +1251,19 @@ async function main(): Promise<void> {
         return executor;
     }
 
+    directFastPath = new DirectAddressFastPath({
+        subagentManager,
+        ensureExecutor: (chatId) => ensureCodeActExecutor(chatId),
+        memory,
+        globalState,
+        accumulator,
+        hasActivePostTaskWindow: (chatId) => postTaskWindows?.hasActiveWindow(chatId) ?? false,
+        getDebounceMs: () => loadConfig().subagent?.directFastPathDebounceMs ?? 1000,
+        onDirectTaskEnqueued: (task) => {
+            markDirectSubagentDeliveryAsRead(task.chatId, "direct-fast-path");
+        },
+    });
+
     function enqueueShellWakeDirectTask(chatId: string, event: ShellWakeEvent): void {
         try {
             const subagent = subagentManager.getOrCreate(chatId);
@@ -1207,6 +1302,7 @@ async function main(): Promise<void> {
         globalState,
         accumulator,
         groundingConfig: appConfig.grounding,
+        getGroundingConfig: () => loadConfig().grounding,
         getActiveUserProfilesForChat: (chatId) => activeUserProfilesForDispatch.get(chatId),
         getQuoteOutput: (index) => metaSandbox?.getOutput(index),
         getHarnessManager: () => harnessManager,
@@ -1238,37 +1334,43 @@ async function main(): Promise<void> {
     log.info("MainAgentLoop 配置完成");
 
     // ─── 贴纸检测定时器（定期扫描待判定的图片） ───
+    let stickerDetectTimer: NodeJS.Timeout | null = null;
+    let stickerDetectStartupTimer: NodeJS.Timeout | null = null;
     const stickerStealingEnabled = appConfig.vision?.stickerStealingEnabled !== false;
-    const visionLlmConfigsForDetector = appConfig.llmRouting.vision
-        ? resolveComponentProfiles("vision", appConfig)
-        : resolveComponentProfiles("session", appConfig);
-    if (stickerStealingEnabled && visionLlmConfigsForDetector.length > 0) {
-        const { StickerDetector } = await import("./core/sticker-detector.js");
-        const minFreq = appConfig.vision?.stickerStealingMinFrequency ?? 3;
-        const intervalMin = appConfig.vision?.stickerStealingIntervalMin ?? 10;
-        const stickerDetector = new StickerDetector({
-            imageCatalog,
-            mediaDownloader: sharedMediaDownloader,
-            memory,
-            visionConfigs: visionLlmConfigsForDetector,
-            minFrequency: minFreq,
-            newStickerEnabledByDefault: appConfig.vision?.newStickerDefault !== "disabled",
-        });
-        const STICKER_DETECT_INTERVAL = intervalMin * 60 * 1000;
-        const stickerDetectTimer = setInterval(() => {
-            stickerDetector.processCandidates().catch(err => {
-                log.warn("贴纸检测定时任务失败", { error: String(err) });
+    if (stickerStealingEnabled) {
+        const { StickerDetector, resolveStickerDetectorProfiles } = await import("./core/sticker-detector.js");
+        if (resolveStickerDetectorProfiles(appConfig).length > 0) {
+            const minFreq = appConfig.vision?.stickerStealingMinFrequency ?? 3;
+            const intervalMin = appConfig.vision?.stickerStealingIntervalMin ?? 10;
+            const stickerDetector = new StickerDetector({
+                imageCatalog,
+                mediaDownloader: sharedMediaDownloader,
+                memory,
+                getVisionConfigs: () => resolveStickerDetectorProfiles(loadConfig()),
+                getTimeoutMs: () => resolveComponentTimeout("sticker_detector", loadConfig()),
+                minFrequency: minFreq,
+                newStickerEnabledByDefault: appConfig.vision?.newStickerDefault !== "disabled",
             });
-        }, STICKER_DETECT_INTERVAL);
-        if (stickerDetectTimer.unref) stickerDetectTimer.unref();
-        // 启动后延迟 1 分钟首次运行
-        setTimeout(() => {
-            stickerDetector.processCandidates().catch(err => {
-                log.warn("贴纸检测首次运行失败", { error: String(err) });
-            });
-        }, 60_000);
-        log.info("贴纸检测定时器已启动", { intervalMin, minFreq });
-    } else if (!stickerStealingEnabled) {
+            const STICKER_DETECT_INTERVAL = intervalMin * 60 * 1000;
+            stickerDetectTimer = setInterval(() => {
+                if (shuttingDown) return;
+                stickerDetector.processCandidates().catch(err => {
+                    log.warn("贴纸检测定时任务失败", { error: String(err) });
+                });
+            }, STICKER_DETECT_INTERVAL);
+            if (stickerDetectTimer.unref) stickerDetectTimer.unref();
+            // 启动后延迟 1 分钟首次运行
+            stickerDetectStartupTimer = setTimeout(() => {
+                stickerDetectStartupTimer = null;
+                if (shuttingDown) return;
+                stickerDetector.processCandidates().catch(err => {
+                    log.warn("贴纸检测首次运行失败", { error: String(err) });
+                });
+            }, 60_000);
+            if (stickerDetectStartupTimer.unref) stickerDetectStartupTimer.unref();
+            log.info("贴纸检测定时器已启动", { intervalMin, minFreq });
+        }
+    } else {
         log.info("偷表情包功能已禁用");
     }
 
@@ -1312,6 +1414,7 @@ async function main(): Promise<void> {
                 metaSandbox,
                 onConfigSaved: async (config) => {
                     tokenStats.setProfiles(config.llmProfiles ?? {});
+                    resetGroundingBackoff();
                     if (config.rateLimiting) {
                         rateLimiter.updateConfig(config.rateLimiting);
                     }
@@ -1668,11 +1771,13 @@ async function main(): Promise<void> {
     // ─── 离线补抓触发 ───
     // 启动后补一次（进程重启期间的消息），之后每次连接从 disconnected 恢复到
     // connected 也补一次（掉线重连比"重启"更常见，也更该补）。
-    const backfillTimers: NodeJS.Timeout[] = [];
+    const backfillTimers = new Set<NodeJS.Timeout>();
+    let backfillConnectionWatcher: NodeJS.Timeout | null = null;
     const scheduleBackfill = (platforms: string[], reason: string, force = false): void => {
         if (!backfillCoordinator) return;
         const delay = resolveBackfillConfig(loadConfig().backfill).delayMs;
         const timer = setTimeout(() => {
+            backfillTimers.delete(timer);
             if (shuttingDown) return;
             log.info("触发离线补抓", { platforms, reason, force });
             backfillCoordinator!.run(platforms, { force }).catch((err) => {
@@ -1680,7 +1785,7 @@ async function main(): Promise<void> {
             });
         }, delay);
         if (timer.unref) timer.unref();
-        backfillTimers.push(timer);
+        backfillTimers.add(timer);
     };
 
     if (resolveBackfillConfig(loadConfig().backfill).enabled) {
@@ -1696,7 +1801,7 @@ async function main(): Promise<void> {
             const state = adapter.getConnectionStatus?.().state;
             if (state) lastConnectionState.set(adapter.platform, state);
         }
-        const connectionWatcher = setInterval(() => {
+        backfillConnectionWatcher = setInterval(() => {
             if (shuttingDown || !backfillCoordinator) return;
             for (const adapter of adapters) {
                 const state = adapter.getConnectionStatus?.().state;
@@ -1708,8 +1813,7 @@ async function main(): Promise<void> {
                 }
             }
         }, 5000);
-        if (connectionWatcher.unref) connectionWatcher.unref();
-        backfillTimers.push(connectionWatcher);
+        if (backfillConnectionWatcher.unref) backfillConnectionWatcher.unref();
     }
 
     const runWithTimeout = async (name: string, fn: () => Promise<void>, timeoutMs = 15_000): Promise<void> => {
@@ -1732,7 +1836,16 @@ async function main(): Promise<void> {
         clearInterval(topicCleanupInterval);
         clearInterval(reflectionInterval);
         clearInterval(schedulerWatchdogInterval);
+        if (stickerDetectTimer) clearInterval(stickerDetectTimer);
+        if (stickerDetectStartupTimer) {
+            clearTimeout(stickerDetectStartupTimer);
+            stickerDetectStartupTimer = null;
+        }
+        for (const timer of postSessionFlushTimers) clearTimeout(timer);
+        postSessionFlushTimers.clear();
+        if (backfillConnectionWatcher) clearInterval(backfillConnectionWatcher);
         for (const timer of backfillTimers) clearTimeout(timer);
+        backfillTimers.clear();
         backfillCoordinator?.dispose();
         if (backgroundDreamingInterval) clearInterval(backgroundDreamingInterval);
 
@@ -1773,6 +1886,7 @@ async function main(): Promise<void> {
             });
         }
 
+        directFastPath?.dispose();
         postTaskWindows.dispose();
 
         // 释放 subagent（含 pipeline 计时器）
@@ -1800,6 +1914,11 @@ async function main(): Promise<void> {
         }
 
         // DB 最后关闭，确保前序写入已完成
+        try {
+            imageCatalog.dispose();
+        } catch (err) {
+            log.warn("ImageCatalog dispose 失败", { error: String(err) });
+        }
         memory.close();
 
         log.info("Graceful shutdown 完成");
