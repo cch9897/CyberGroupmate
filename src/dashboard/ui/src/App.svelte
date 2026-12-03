@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import { get } from 'svelte/store';
   import { connectWS } from './lib/ws.js';
   import { api } from './lib/api.js';
   import { appState, activeTab, topicDetailId, messages, wsStatus } from './lib/stores.js';
@@ -27,7 +28,7 @@
   import EnqueueModal from './panels/EnqueueModal.svelte';
   import MemoryEditModal from './panels/MemoryEditModal.svelte';
 
-  const OVERVIEW_POLL_WS_CONNECTED_MS = 15000;
+  const OVERVIEW_POLL_WS_CONNECTED_MS = 30000;
   const OVERVIEW_POLL_WS_DISCONNECTED_MS = 5000;
 
   let refreshTimer = null;
@@ -105,24 +106,25 @@
     <StatsBar />
     <TabNav />
 
-    <div class:hidden={$activeTab !== 'messages'}><MessagesPanel /></div>
-    <div class:hidden={$activeTab !== 'topics'}><TopicsPanel /></div>
-    <div class:hidden={$activeTab !== 'queue'}><QueuePanel /></div>
-    <div class:hidden={$activeTab !== 'decisions'}><DecisionsPanel /></div>
-    <div class:hidden={$activeTab !== 'codeact'}><CodeActPanel /></div>
-    <div class:hidden={$activeTab !== 'subagent-tasks'}><SubagentTasksPanel /></div>
-    <div class:hidden={$activeTab !== 'mcp'}><McpPanel /></div>
-    <div class:hidden={$activeTab !== 'recording'}><RecordingPanel /></div>
-    <div class:hidden={$activeTab !== 'llm-log'}><LLMLogPanel /></div>
-    <div class:hidden={$activeTab !== 'token-stats'}><TokenStatsPanel /></div>
-    <div class:hidden={$activeTab !== 'memory'}><MemoryPanel /></div>
-    <div class:hidden={$activeTab !== 'stickers'}><StickersPanel /></div>
-    <div class:hidden={$activeTab !== 'skills'}><SkillsPanel /></div>
-    <div class:hidden={$activeTab !== 'scheduler'}><SchedulerPanel /></div>
-    <div class:hidden={$activeTab !== 'system'}><SystemPanel /></div>
-    <div class:hidden={$activeTab !== 'background-agent'}><BackgroundAgentPanel /></div>
-    <div class:hidden={$activeTab !== 'config'}><ConfigPanel /></div>
-    <div class:hidden={$activeTab !== 'topic-detail'}><TopicDetailPanel /></div>
+    {#if $activeTab === 'messages'}<MessagesPanel />
+    {:else if $activeTab === 'topics'}<TopicsPanel />
+    {:else if $activeTab === 'queue'}<QueuePanel />
+    {:else if $activeTab === 'decisions'}<DecisionsPanel />
+    {:else if $activeTab === 'codeact'}<CodeActPanel />
+    {:else if $activeTab === 'subagent-tasks'}<SubagentTasksPanel />
+    {:else if $activeTab === 'mcp'}<McpPanel />
+    {:else if $activeTab === 'recording'}<RecordingPanel />
+    {:else if $activeTab === 'llm-log'}<LLMLogPanel />
+    {:else if $activeTab === 'token-stats'}<TokenStatsPanel />
+    {:else if $activeTab === 'memory'}<MemoryPanel />
+    {:else if $activeTab === 'stickers'}<StickersPanel />
+    {:else if $activeTab === 'skills'}<SkillsPanel />
+    {:else if $activeTab === 'scheduler'}<SchedulerPanel />
+    {:else if $activeTab === 'system'}<SystemPanel />
+    {:else if $activeTab === 'background-agent'}<BackgroundAgentPanel />
+    {:else if $activeTab === 'config'}<ConfigPanel />
+    {:else if $activeTab === 'topic-detail'}<TopicDetailPanel />
+    {/if}
 
     <EnqueueModal />
     <MemoryEditModal />

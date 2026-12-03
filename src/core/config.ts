@@ -9,6 +9,7 @@
  */
 
 import { readFileSync, existsSync, writeFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { parse as parseYAML, stringify as stringifyYAML } from "yaml";
 import { clearAllPools } from "./llm-pool.js";
 
@@ -698,6 +699,7 @@ const CONFIG_STAT_CHECK_INTERVAL_MS = 1000;
 
 let _cached: AppConfig | null = null;
 let _cachedPath: string | null = null;
+let _cachedResolvedPath: string | null = null;
 let _cachedMtimeMs: number | null = null;
 let _cachedSize: number | null = null;
 let _lastStatCheckAt = 0;
@@ -713,14 +715,15 @@ function statConfigFile(path: string): { mtimeMs: number; size: number } | null 
 
 export function loadConfig(configPath?: string, forceReload?: boolean): AppConfig {
     const path = configPath ?? _cachedPath ?? "config.yaml";
+    const resolvedPath = resolve(path);
     const now = Date.now();
 
-    if (_cached && !forceReload && (configPath === undefined || _cachedPath === configPath)) {
+    if (_cached && !forceReload && _cachedResolvedPath === resolvedPath) {
         if (now - _lastStatCheckAt < CONFIG_STAT_CHECK_INTERVAL_MS) {
             return _cached;
         }
         _lastStatCheckAt = now;
-        const st = statConfigFile(path);
+        const st = statConfigFile(resolvedPath);
         const unchanged = st === null
             ? (_cachedMtimeMs === null && _cachedSize === null)
             : (st.mtimeMs === _cachedMtimeMs && st.size === _cachedSize);
@@ -731,16 +734,16 @@ export function loadConfig(configPath?: string, forceReload?: boolean): AppConfi
     }
 
     let fileConfig: Record<string, unknown> = {};
-    const fileStat = existsSync(path) ? statConfigFile(path) : null;
+    const fileStat = existsSync(resolvedPath) ? statConfigFile(resolvedPath) : null;
 
     if (fileStat) {
         try {
-            const raw = readFileSync(path, "utf-8");
+            const raw = readFileSync(resolvedPath, "utf-8");
             fileConfig = parseYAML(raw, { merge: true }) ?? {};
         } catch (err) {
             console.error(`[Config] config.yaml 解析错误: ${err instanceof Error ? err.message : err}`);
             // 热重载期间若 YAML 暂时不合法，保留上一份有效配置，避免覆盖为默认值
-            if (_cached && !forceReload && _cachedPath === path) {
+            if (_cached && !forceReload && _cachedResolvedPath === resolvedPath) {
                 _lastStatCheckAt = now;
                 return _cached;
             }
@@ -894,6 +897,7 @@ export function loadConfig(configPath?: string, forceReload?: boolean): AppConfi
 
     _cached = config;
     _cachedPath = path;
+    _cachedResolvedPath = resolvedPath;
     _cachedMtimeMs = fileStat?.mtimeMs ?? null;
     _cachedSize = fileStat?.size ?? null;
     _lastStatCheckAt = now;
@@ -961,6 +965,7 @@ export function resolveEmbeddingConfig(config?: AppConfig): EmbeddingConfig | un
 export function clearConfigCache(): void {
     _cached = null;
     _cachedPath = null;
+    _cachedResolvedPath = null;
     _cachedMtimeMs = null;
     _cachedSize = null;
     _lastStatCheckAt = 0;

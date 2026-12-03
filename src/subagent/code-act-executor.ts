@@ -143,6 +143,8 @@ function formatPendingMessageLine(message: PostTaskReactionMessage, stickerDescr
         replyToUserId: message.replyToUserId,
         replyToMsgId: message.replyToMessageId,
         replyToText: message.replyToText,
+        threadId: message.threadId,
+        rootId: message.rootId,
         mediaType: message.mediaType,
         mediaInfo: message.mediaInfo,
     }, {
@@ -173,6 +175,8 @@ function formatPendingMessages(messages: PostTaskReactionMessage[], stickerDescr
             replyToUserId: message.replyToUserId,
             replyToMsgId: message.replyToMessageId,
             replyToText: message.replyToText,
+            threadId: message.threadId,
+            rootId: message.rootId,
             mediaType: message.mediaType,
             mediaInfo: message.mediaInfo,
         }, { includeMediaTags: true, stickerDescriptionLookup })
@@ -261,6 +265,8 @@ export function getPlatformExecutionGuidance(platform: string): string {
     if (platform !== "feishu") return "";
     return [
         "## Feishu 使用约定",
+        "有话题标记的消息用 feishu.getThreadMessages(chatId, threadId, { sortType: 'asc' }) 读前文。续页传返回的 threadId、pageToken 和 sortType。首页 rootMessage 为根消息，null 表示撤回，省略表示根消息未知。回复必须带 replyToMessageId，默认跟随目标消息话题；显式 replyInThread:false 回主频道。",
+        "feishu.getChat(chatId) 返回 chatMode、groupMessageType 和平台无关的 threading 拓扑。threading.policy='topic_only' 表示话题群或话题形式群；需要主动发起新讨论时调用 feishu.createTopic(chatId, text, { mentions })，普通群会拒绝而不会退化成主频道消息。成功回执必须包含 threadId。",
         "只向当前任务绑定的 chatId（feishu:oc_x）发送；消息 ID 使用原始 om_x，用户 ID 使用 feishu:ou_x，不凭昵称猜 ID。",
         'await feishu.sendText(chatId, "正文", { replyToMessageId: "om_x", replyInThread: true, mentions: [{ userId: "feishu:ou_x", displayName: "名字" }] }); 可省略 options；replyInThread 必须有 replyToMessageId。文本含提及编码后最多 20 KiB。',
         'await feishu.sendMedia(chatId, { type: "photo", path: "media/image.png", caption: "说明" }, { replyToMessageId: "om_x" }); type 支持 photo/document/audio/video，可选 fileName 和音视频 duration；path 必须是 workspace 内本地文件，图片最多 10 MiB，其他文件最多 30 MiB。',
@@ -1279,7 +1285,7 @@ export class CodeActExecutor {
                 .map((t) => t.assistantMessage?.trim())
                 .filter((msg): msg is string => Boolean(msg))
                 .join("\n") || undefined,
-            sentMessages: sentCollector.allSent.map(m => ({ messageId: m.messageId, text: m.text, timestamp: m.timestamp })),
+            sentMessages: sentCollector.allSent.map(m => ({ messageId: m.messageId, text: m.text, timestamp: m.timestamp, threadId: m.threadId, rootId: m.rootId })),
             tokensUsed: (sessionResult as any).tokensUsed ?? undefined,
             error: sessionResult.error,
             durationMs,
@@ -1690,6 +1696,8 @@ export class CodeActExecutor {
                 text: message.text,
                 timestamp: message.timestamp,
                 replyTo: replyTo ?? (replyToMsgId ? `msg#${replyToMsgId}` : undefined),
+                threadId: message.threadId,
+                rootId: message.rootId,
                 replyToUserId,
                 replyToMsgId,
                 replyToText,
@@ -1872,6 +1880,8 @@ export class CodeActExecutor {
                         ? (replyTo ?? `msg#${m.replyToMessageId}`)
                         : undefined,
                     replyToMsgId: m.replyToMessageId ?? undefined,
+                    threadId: m.threadId,
+                    rootId: m.rootId,
                     replyToText,
                     mediaType: m.mediaType ?? undefined,
                     mediaInfo: m.mediaInfo ?? undefined,
@@ -2176,6 +2186,8 @@ export class CodeActExecutor {
                 timestamp: msg.timestamp,
                 replyTo,
                 replyToMsgId: msg.replyToMessageId,
+                threadId: msg.threadId,
+                rootId: msg.rootId,
                 replyToText,
                 mediaType: msg.mediaType,
                 mediaInfo: msg.mediaInfo,

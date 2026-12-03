@@ -203,6 +203,8 @@ export class Observer {
             replyTo: typeof (m.event as any).replyTo === "string" ? (m.event as any).replyTo : undefined,
             replyToUserId: typeof (m.event as any).replyToUserId === "string" ? (m.event as any).replyToUserId : undefined,
             replyToText: typeof (m.event as any).replyToText === "string" ? (m.event as any).replyToText : undefined,
+            threadId: m.event.threadId ? String(m.event.threadId) : undefined,
+            rootId: m.event.rootId ? String(m.event.rootId) : undefined,
             mediaType: (m.event as any).mediaInfo?.type ?? undefined,
             mediaInfo: (m.event as any).mediaInfo ? JSON.stringify((m.event as any).mediaInfo) : undefined,
         }));

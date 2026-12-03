@@ -62,7 +62,7 @@ export const COLUMN_WHITELIST = {
     ],
     message_log: [
         "message_id", "chat_id", "user_id", "display_name",
-        "text", "reply_to_message_id", "timestamp", "media_type", "media_info", "recalled",
+        "text", "reply_to_message_id", "thread_id", "root_id", "timestamp", "media_type", "media_info", "recalled",
     ],
     session_digests: [
         "kind", "actor_type", "actor_id", "source_chat_id", "source_chat_title",

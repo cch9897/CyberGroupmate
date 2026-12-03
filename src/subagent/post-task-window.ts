@@ -836,6 +836,8 @@ function toReactionMessage(
         replyToText: typeof (event as { replyToText?: unknown }).replyToText === "string"
             ? String((event as { replyToText?: string }).replyToText)
             : undefined,
+        threadId: event.threadId != null ? String(event.threadId) : undefined,
+        rootId: event.rootId != null ? String(event.rootId) : undefined,
         mediaType: (event as { mediaInfo?: { type?: unknown } }).mediaInfo?.type != null
             ? String((event as { mediaInfo?: { type?: unknown } }).mediaInfo?.type)
             : undefined,
@@ -990,6 +992,8 @@ function formatReactionMessageLine(
         replyToUserId: message.replyToUserId,
         replyToMsgId: message.replyToMessageId,
         replyToText: message.replyToText,
+        threadId: message.threadId,
+        rootId: message.rootId,
         mediaType: message.mediaType,
         mediaInfo: message.mediaInfo,
     }, { includeMediaTags: true, stickerDescriptionLookup });
@@ -1136,6 +1140,8 @@ async function enrichFollowUpJudgeMessages(
         });
         return {
             id: message.messageId,
+            threadId: message.threadId,
+            rootId: message.rootId,
             sender: message.sender,
             userId: message.userId,
             mentions: message.mentions,
