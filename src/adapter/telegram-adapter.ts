@@ -100,6 +100,10 @@ interface TelegramClientLike {
         add(handler: (msg: unknown) => void | Promise<void>): void;
         remove(handler: (msg: unknown) => void | Promise<void>): void;
     };
+    onDeleteMessage?: {
+        add(handler: (update: unknown) => void | Promise<void>): void;
+        remove(handler: (update: unknown) => void | Promise<void>): void;
+    };
     destroy?(): Promise<void>;
     getMe?(): Promise<unknown>;
     sendText?(chatId: unknown, text: unknown, opts?: unknown): Promise<unknown>;
@@ -299,6 +303,7 @@ export class TelegramAdapter implements PlatformAdapter {
     private client: any | null = null;
     private selfUser: PlainUser | null = null;
     private messageHandler: ((msg: any) => Promise<void>) | null = null;
+    private deleteMessageHandler: ((update: any) => void) | null = null;
     private readonly connection = new ConnectionTracker("telegram");
     private stopRequested = false;
     private reconnectTimer: NodeJS.Timeout | null = null;
@@ -478,6 +483,37 @@ export class TelegramAdapter implements PlatformAdapter {
         };
 
         client.onNewMessage.add(this.messageHandler);
+        this.deleteMessageHandler = (update: any) => {
+            const rawIds: unknown[] = Array.isArray(update?.messageIds)
+                ? update.messageIds
+                : Array.isArray(update?.raw?.messages)
+                    ? update.raw.messages
+                    : [];
+            const messageIds = rawIds.map((id) => String(id ?? "").trim()).filter(Boolean);
+            if (messageIds.length === 0) return;
+
+            const channelId = update?.channelId;
+            const chatId = typeof channelId === "number" && Number.isFinite(channelId)
+                ? composeChatId("telegram", String(channelId))
+                : undefined;
+            const timestamp = new Date().toISOString();
+
+            log.debug("接收 Telegram 消息删除/撤回事件", { chatId, messageIds });
+            this.nc.push({
+                type: "nc.message_recalled",
+                scene: "telegram",
+                ...(chatId ? { chatId } : {}),
+                messageIds,
+                timestamp,
+                payload: {
+                    scene: "telegram",
+                    ...(chatId ? { chatId } : {}),
+                    messageIds,
+                    timestamp,
+                },
+            } as never);
+        };
+        client.onDeleteMessage?.add?.(this.deleteMessageHandler);
         this.print(`✅ TelegramAdapter 已启动: ${this.selfUser.displayName ?? this.selfUser.firstName ?? this.selfUser.id} (${this.selfUser.id})`);
     }
 
@@ -491,6 +527,10 @@ export class TelegramAdapter implements PlatformAdapter {
         if (this.messageHandler) {
             this.client.onNewMessage.remove(this.messageHandler);
             this.messageHandler = null;
+        }
+        if (this.deleteMessageHandler) {
+            this.client.onDeleteMessage?.remove?.(this.deleteMessageHandler);
+            this.deleteMessageHandler = null;
         }
 
         if (typeof this.client.destroy === "function") {
@@ -737,11 +777,15 @@ export class TelegramAdapter implements PlatformAdapter {
             if (this.messageHandler) {
                 client.onNewMessage?.remove?.(this.messageHandler);
             }
+            if (this.deleteMessageHandler) {
+                client.onDeleteMessage?.remove?.(this.deleteMessageHandler);
+            }
             await client.destroy?.();
         } catch (err) {
             log.warn("Telegram client 销毁失败", { reason, error: String(err) });
         }
         this.messageHandler = null;
+        this.deleteMessageHandler = null;
     }
 
     private scheduleReconnect(reason: string): void {

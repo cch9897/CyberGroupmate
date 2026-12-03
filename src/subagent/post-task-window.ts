@@ -390,6 +390,29 @@ export class PostTaskWindowManager {
         });
     }
 
+    /**
+     * 从活跃的 post-task window 中剔除已撤回消息，避免触发 follow-up 回复或注入后续 callback。
+     */
+    removeMessages(chatId: string, messageIds: ReadonlySet<string>): number {
+        const window = this.windows.get(chatId);
+        if (!window || messageIds.size === 0) return 0;
+        const before = window.messages.length;
+        window.messages = window.messages.filter((item) => !messageIds.has(item.messageId));
+        for (const id of messageIds) {
+            window.deliveredMessageIds.delete(id);
+            window.triagedMessageIds.delete(id);
+        }
+        const removed = before - window.messages.length;
+        if (removed > 0) {
+            log.info("post-task window removed recalled message(s)", {
+                chatId,
+                removed,
+                remaining: window.messages.length,
+            });
+        }
+        return removed;
+    }
+
     dispose(): void {
         for (const window of this.windows.values()) {
             if (window.timer) clearTimeout(window.timer);
@@ -579,21 +602,36 @@ export class PostTaskWindowManager {
             });
             if (this.windows.get(chatId) !== window) return;
 
-            for (const message of candidates) {
+            const remainingCandidates = candidates.filter((message) =>
+                window.messages.some((wm) => wm.messageId === message.messageId)
+            );
+            for (const message of remainingCandidates) {
                 window.triagedMessageIds.add(message.messageId);
+            }
+            if (remainingCandidates.length === 0) {
+                log.info("post-task follow-up skipped: candidate messages recalled during classification", { chatId });
+                return;
             }
 
             if (!decision.hasFollowUp) {
                 log.debug("post-task follow-up classifier: no follow-up", {
                     chatId,
-                    messages: candidates.length,
+                    messages: remainingCandidates.length,
                     reason: decision.reason,
                 });
                 return;
             }
 
-            const triggerMessage = candidates.find((message) => message.messageId === decision.triggerMessageId)
-                ?? candidates[candidates.length - 1];
+            if (decision.triggerMessageId && !remainingCandidates.some((m) => m.messageId === decision.triggerMessageId)) {
+                log.info("post-task follow-up skipped: trigger message recalled during classification", {
+                    chatId,
+                    triggerMessageId: decision.triggerMessageId,
+                });
+                return;
+            }
+
+            const triggerMessage = remainingCandidates.find((message) => message.messageId === decision.triggerMessageId)
+                ?? remainingCandidates[remainingCandidates.length - 1];
             this.forwardWindowMessages(window, triggerMessage, {
                 directReason: "llm-followup",
                 decisionReason: `Post-task follow-up classifier: ${decision.reason ?? "follow-up detected"}`,

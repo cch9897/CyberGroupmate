@@ -9,6 +9,7 @@
   let editModal;
   let searchQuery = '';
   let activeSearchQuery = '';
+  let failedStickers = {};
 
   // 全局 sticker 发送模式（从 config 中读取）
   let stickerSendingMode = 'allow_all';
@@ -27,6 +28,7 @@
   async function loadStickers() {
     const query = activeSearchQuery.trim();
     const path = query ? `/stickers?q=${encodeURIComponent(query)}` : '/stickers';
+    failedStickers = {};
     stickers = await api(path);
     // 翻页重置到第一页如果当前页超出范围
     if (currentPage > totalPages) currentPage = Math.max(1, totalPages);
@@ -237,15 +239,16 @@
                   </td>
                 {/if}
                 <td>
-                  {#if s.hasImage}
+                  {#if s.hasImage && !failedStickers[s.uniqueFileId]}
                     <img
                       src={getStickerImageUrl(s.uniqueFileId)}
                       alt={s.emoji || '贴纸'}
                       class="sticker-thumb"
                       loading="lazy"
+                      on:error={() => { failedStickers = { ...failedStickers, [s.uniqueFileId]: true }; }}
                     />
                   {:else}
-                    <span class="text-xs opacity-40">-</span>
+                    <span class="text-xs opacity-40" title={failedStickers[s.uniqueFileId] ? '图片加载失败' : ''}>-</span>
                   {/if}
                 </td>
                 <td class="text-xl">{s.emoji || '-'}</td>

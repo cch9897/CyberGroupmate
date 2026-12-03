@@ -728,11 +728,12 @@ export class FeishuAdapter implements PlatformAdapter {
                 this.chatTypes.delete(chatId);
             }
         }
+        const normalizedMessageId = ID_PATTERNS.om_.test(messageId) ? rawId(messageId, "om_") : undefined;
         this.nc.push({
             type: `feishu.${eventType.replace(/^im\./, "").replaceAll(".", "_")}`,
             scene: "feishu",
             ...(chatId ? { chatId } : {}),
-            ...(ID_PATTERNS.om_.test(messageId) ? { messageId } : {}),
+            ...(normalizedMessageId ? { messageId: normalizedMessageId } : {}),
             payload: event,
         });
     }

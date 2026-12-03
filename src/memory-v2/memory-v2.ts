@@ -277,6 +277,50 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     /** enforce=off 时关闭 memory 层隐私兜底（总开关）；warn/block 都按私密处理（内部上下文恒 fail-closed）。 */
     private privacyEnforced = true;
 
+    /**
+     * 最近撤回消息内存标记：防异步媒体下载慢于撤回事件导致的乱序到达，
+     * 也为出站回复闸口提供 O(1) 快速判定。
+     */
+    private static readonly RECENTLY_RECALLED_MAX = 5000;
+    private static readonly RECENTLY_RECALLED_TTL_MS = 10 * 60_000;
+    private readonly recentlyRecalledAt = new Map<string, number>();
+
+    private rememberRecentlyRecalledKey(key: string, ts: number = Date.now()): void {
+        if (this.recentlyRecalledAt.has(key)) this.recentlyRecalledAt.delete(key);
+        this.recentlyRecalledAt.set(key, ts);
+        while (this.recentlyRecalledAt.size > MemoryStoreV2.RECENTLY_RECALLED_MAX) {
+            const oldest = this.recentlyRecalledAt.keys().next().value;
+            if (oldest === undefined) break;
+            this.recentlyRecalledAt.delete(oldest);
+        }
+    }
+
+    private isRecentlyRecalledInMemory(chatId: string, messageId: string): boolean {
+        const cleanMsgId = messageId.trim();
+        if (!chatId || !cleanMsgId || this.recentlyRecalledAt.size === 0) return false;
+        const nowMs = Date.now();
+        const checkKey = (key: string): boolean => {
+            const ts = this.recentlyRecalledAt.get(key);
+            if (ts === undefined) return false;
+            if (nowMs - ts > MemoryStoreV2.RECENTLY_RECALLED_TTL_MS) {
+                this.recentlyRecalledAt.delete(key);
+                return false;
+            }
+            return true;
+        };
+        if (checkKey(`chat:${chatId}:${cleanMsgId}`)) return true;
+        const colonIdx = chatId.indexOf(":");
+        const platform = colonIdx > 0 ? chatId.slice(0, colonIdx) : "";
+        if (platform === "telegram") {
+            if (!chatId.startsWith("telegram:-100") && checkKey(`tg_non_channel:${cleanMsgId}`)) {
+                return true;
+            }
+        } else if (platform && checkKey(`platform:${platform}:${cleanMsgId}`)) {
+            return true;
+        }
+        return false;
+    }
+
     /** 注入全局隐私分级（config.privacy.sensitiveChats / dmAutoPrivate / enforce）。 */
     setPrivacyClassification(opts: { sensitiveChats?: string[]; dmAutoPrivate?: boolean; enforce?: "block" | "warn" | "off" }): void {
         this.privacyDeps = buildVisibilityDeps({
@@ -535,6 +579,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 mentions TEXT,
                 access_control_blocked INTEGER NOT NULL DEFAULT 0,
                 access_control_released INTEGER NOT NULL DEFAULT 0,
+                recalled INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (chat_id, message_id)
             );
             CREATE INDEX IF NOT EXISTS idx_msglog_chat_time ON message_log(chat_id, timestamp);
@@ -610,6 +655,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN media_info TEXT`); } catch { /* 列已存在 */ }
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN access_control_blocked INTEGER NOT NULL DEFAULT 0`); } catch { /* 列已存在 */ }
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN access_control_released INTEGER NOT NULL DEFAULT 0`); } catch { /* 列已存在 */ }
+        try { this.db.exec(`ALTER TABLE message_log ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0`); } catch { /* 列已存在 */ }
         try {
             this.db.exec(`
                 CREATE INDEX IF NOT EXISTS idx_msglog_ac_pending
@@ -1137,7 +1183,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     countRecentMessages(chatId: string, days: number): number {
         const since = new Date(Date.now() - days * 86400_000).toISOString();
         const row = this.db.prepare(
-            "SELECT COUNT(*) as cnt FROM message_log WHERE chat_id = ? AND timestamp >= ?"
+            "SELECT COUNT(*) as cnt FROM message_log WHERE chat_id = ? AND recalled = 0 AND timestamp >= ?"
         ).get(chatId, since) as { cnt: number } | undefined;
         return row?.cnt ?? 0;
     }
@@ -1148,24 +1194,137 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const insert = this.db.prepare(`
             INSERT OR IGNORE INTO message_log
                 (message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions,
-                 access_control_blocked, access_control_released)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                 access_control_blocked, access_control_released, recalled)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         `);
 
         const batch = this.db.transaction((msgs: MessageLogEntry[]) => {
             for (const m of msgs) {
+                const isRecalled = Boolean(m.recalled || this.isRecentlyRecalledInMemory(m.chatId, m.messageId));
                 insert.run(
                     m.messageId, m.chatId, m.userId, m.displayName,
                     m.text, m.replyToMessageId ?? null, m.timestamp,
                     m.mediaType ?? null, m.mediaInfo ?? null,
                     m.mentions === undefined ? null : JSON.stringify(m.mentions),
                     m.accessControlBlocked ? 1 : 0,
+                    isRecalled ? 1 : 0,
                 );
             }
         });
 
         batch(messages);
         log.debug("storeMessageBatch", { count: messages.length });
+    }
+
+    /**
+     * 标记消息已被撤回/删除。
+     * - 保留 message_log 行但置 recalled = 1，使 getBackfillWatermark 水位线与 INSERT OR IGNORE 幂等性不倒退，
+     *   同时所有面向 Agent 的上下文查询默认过滤 recalled = 0。
+     * - 当平台撤回事件未携带 chatId（如 Telegram 私聊/基础群 updateDeleteMessages 或飞书未附带 chat_id）时，
+     *   从 message_log 反查命中的 (chatId, messageId)。
+     * - 同时写入内存短期缓存，拦截「媒体下载慢于撤回事件」导致的乱序到达。
+     */
+    markMessagesRecalled(options: {
+        chatId?: string;
+        messageIds: string[];
+        platform?: string;
+    }): Array<{ chatId: string; messageId: string }> {
+        const cleanIds = [...new Set(options.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
+        if (cleanIds.length === 0) return [];
+
+        const explicitChatId = options.chatId?.trim() || undefined;
+        const platform = options.platform?.trim() || (explicitChatId ? explicitChatId.split(":")[0] : undefined);
+        const nowMs = Date.now();
+
+        for (const msgId of cleanIds) {
+            if (explicitChatId) {
+                this.rememberRecentlyRecalledKey(`chat:${explicitChatId}:${msgId}`, nowMs);
+            } else if (platform === "telegram") {
+                this.rememberRecentlyRecalledKey(`tg_non_channel:${msgId}`, nowMs);
+            } else if (platform) {
+                this.rememberRecentlyRecalledKey(`platform:${platform}:${msgId}`, nowMs);
+            }
+        }
+
+        const affected: Array<{ chatId: string; messageId: string }> = [];
+        const seenAffected = new Set<string>();
+        const recordAffected = (cId: string, mId: string) => {
+            const key = `${cId}\0${mId}`;
+            if (seenAffected.has(key)) return;
+            seenAffected.add(key);
+            affected.push({ chatId: cId, messageId: mId });
+        };
+
+        const CHUNK = 200;
+        this.runInTransaction(() => {
+            if (explicitChatId) {
+                for (const msgId of cleanIds) {
+                    recordAffected(explicitChatId, msgId);
+                }
+                for (let i = 0; i < cleanIds.length; i += CHUNK) {
+                    const chunk = cleanIds.slice(i, i + CHUNK);
+                    const placeholders = chunk.map(() => "?").join(", ");
+                    this.db.prepare(
+                        `UPDATE message_log SET recalled = 1
+                         WHERE chat_id = ? AND message_id IN (${placeholders}) AND recalled = 0`
+                    ).run(explicitChatId, ...chunk);
+                }
+                return;
+            }
+
+            for (let i = 0; i < cleanIds.length; i += CHUNK) {
+                const chunk = cleanIds.slice(i, i + CHUNK);
+                const placeholders = chunk.map(() => "?").join(", ");
+                let rows: Array<{ chat_id: string; message_id: string }>;
+                if (platform === "telegram") {
+                    rows = this.db.prepare(
+                        `SELECT chat_id, message_id FROM message_log
+                         WHERE chat_id LIKE 'telegram:%'
+                           AND chat_id NOT LIKE 'telegram:-100%'
+                           AND message_id IN (${placeholders})`
+                    ).all(...chunk) as Array<{ chat_id: string; message_id: string }>;
+                } else if (platform) {
+                    rows = this.db.prepare(
+                        `SELECT chat_id, message_id FROM message_log
+                         WHERE chat_id LIKE ?
+                           AND message_id IN (${placeholders})`
+                    ).all(`${platform}:%`, ...chunk) as Array<{ chat_id: string; message_id: string }>;
+                } else {
+                    rows = this.db.prepare(
+                        `SELECT chat_id, message_id FROM message_log
+                         WHERE message_id IN (${placeholders})`
+                    ).all(...chunk) as Array<{ chat_id: string; message_id: string }>;
+                }
+
+                for (const row of rows) {
+                    this.rememberRecentlyRecalledKey(`chat:${row.chat_id}:${row.message_id}`, nowMs);
+                    recordAffected(row.chat_id, row.message_id);
+                    this.db.prepare(
+                        `UPDATE message_log SET recalled = 1
+                         WHERE chat_id = ? AND message_id = ? AND recalled = 0`
+                    ).run(row.chat_id, row.message_id);
+                }
+            }
+        });
+
+        log.debug("markMessagesRecalled", {
+            explicitChatId,
+            platform,
+            requested: cleanIds.length,
+            affected: affected.length,
+        });
+        return affected;
+    }
+
+    /** 查询指定消息是否已被撤回/删除 */
+    isMessageRecalled(chatId: string, messageId: string): boolean {
+        const cleanMsgId = String(messageId ?? "").trim();
+        if (!chatId || !cleanMsgId) return false;
+        if (this.isRecentlyRecalledInMemory(chatId, cleanMsgId)) return true;
+        const row = this.db.prepare(
+            "SELECT recalled FROM message_log WHERE chat_id = ? AND message_id = ? LIMIT 1"
+        ).get(chatId, cleanMsgId) as { recalled?: number } | undefined;
+        return Number(row?.recalled) === 1;
     }
 
     /** 写入核心事实到 core_facts 表 */
@@ -2777,14 +2936,19 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         return profiles;
     }
 
-    getRecentMessages(chatId: string, limit: number = 5, options: { includeBlocked?: boolean } = {}): RecentMessageEntry[] {
+    getRecentMessages(
+        chatId: string,
+        limit: number = 5,
+        options: { includeBlocked?: boolean; includeRecalled?: boolean } = {},
+    ): RecentMessageEntry[] {
         if (!chatId || typeof chatId !== "string") return [];
         const includeBlocked = options.includeBlocked ?? true;
+        const includeRecalled = options.includeRecalled ?? false;
         const rows = this.db.prepare(
             `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions,
-                    access_control_blocked
+                    access_control_blocked, recalled
              FROM message_log
-             WHERE chat_id = ?${includeBlocked ? "" : " AND access_control_blocked = 0"}
+             WHERE chat_id = ?${includeBlocked ? "" : " AND access_control_blocked = 0"}${includeRecalled ? "" : " AND recalled = 0"}
              ORDER BY timestamp DESC
              LIMIT ?`
         ).all(chatId, limit) as Record<string, unknown>[];
@@ -2801,6 +2965,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             mediaInfo: (row.media_info as string) ?? undefined,
             mentions: readMessageMentions(row.mentions),
             accessControlBlocked: Number(row.access_control_blocked) === 1,
+            recalled: Number(row.recalled) === 1,
         }));
     }
 
@@ -2810,7 +2975,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions,
                     access_control_blocked
              FROM message_log
-             WHERE chat_id = ? AND access_control_blocked = 1 AND access_control_released = 0
+             WHERE chat_id = ? AND access_control_blocked = 1 AND access_control_released = 0 AND recalled = 0
              ORDER BY timestamp DESC
              LIMIT ?`
         ).all(chatId, boundedLimit) as Record<string, unknown>[];
@@ -2833,7 +2998,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     countPendingAccessControlMessages(chatId: string): number {
         const row = this.db.prepare(
             `SELECT COUNT(*) AS cnt FROM message_log
-             WHERE chat_id = ? AND access_control_blocked = 1 AND access_control_released = 0`
+             WHERE chat_id = ? AND access_control_blocked = 1 AND access_control_released = 0 AND recalled = 0`
         ).get(chatId) as { cnt?: number } | undefined;
         return Number(row?.cnt ?? 0);
     }
@@ -3039,7 +3204,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         limit?: number;
     } = {}): MessageSearchResult[] {
         const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
-        const conditions = ["text LIKE ?"];
+        const conditions = ["recalled = 0", "text LIKE ?"];
         const params: unknown[] = [`%${query}%`];
 
         if (options.chatId) {
@@ -3089,6 +3254,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         before?: string;
         limit?: number;
         includeBlocked?: boolean;
+        includeRecalled?: boolean;
     } = {}): MessageSearchResult[] {
         const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
         const conditions: string[] = [];
@@ -3096,6 +3262,9 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
         if ((options.includeBlocked ?? true) === false) {
             conditions.push("access_control_blocked = 0");
+        }
+        if ((options.includeRecalled ?? false) === false) {
+            conditions.push("recalled = 0");
         }
 
         const chatIds = [...new Set((options.chatIds ?? []).map(String).filter(Boolean))];
@@ -3234,11 +3403,12 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
     // ── 单条消息查询 ──
 
-    getMessageById(chatId: string, messageId: string): RecentMessageEntry | null {
+    getMessageById(chatId: string, messageId: string, options: { includeRecalled?: boolean } = {}): RecentMessageEntry | null {
+        const includeRecalled = options.includeRecalled ?? false;
         const row = this.db.prepare(
-            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
+            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions, recalled
              FROM message_log
-             WHERE chat_id = ? AND message_id = ?
+             WHERE chat_id = ? AND message_id = ?${includeRecalled ? "" : " AND recalled = 0"}
              LIMIT 1`
         ).get(chatId, messageId) as Record<string, unknown> | undefined;
 
@@ -3255,6 +3425,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             mediaType: (row.media_type as string) ?? undefined,
             mediaInfo: (row.media_info as string) ?? undefined,
             mentions: readMessageMentions(row.mentions),
+            recalled: Number(row.recalled) === 1,
         };
     }
 
@@ -3280,7 +3451,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                     const beforeCtx = this.db.prepare(`
                         SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
                         FROM message_log 
-                        WHERE chat_id = ? AND user_id = ? AND timestamp <= ?
+                        WHERE chat_id = ? AND user_id = ? AND recalled = 0 AND timestamp <= ?
                         ORDER BY timestamp DESC
                         LIMIT ?
                     `).all(chatId, parent.userId, parent.timestamp, limitPerNode + 1) as Record<string, unknown>[];
@@ -3289,7 +3460,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                     const afterCtx = this.db.prepare(`
                         SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
                         FROM message_log 
-                        WHERE chat_id = ? AND user_id = ? AND timestamp > ?
+                        WHERE chat_id = ? AND user_id = ? AND recalled = 0 AND timestamp > ?
                         ORDER BY timestamp ASC
                         LIMIT ?
                     `).all(chatId, parent.userId, parent.timestamp, limitPerNode) as Record<string, unknown>[];
@@ -3338,7 +3509,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             const rows = this.db.prepare(
                 `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
                  FROM message_log
-                 WHERE chat_id = ? AND message_id IN (${placeholders})`
+                 WHERE chat_id = ? AND recalled = 0 AND message_id IN (${placeholders})`
             ).all(chatId, ...chunk) as Record<string, unknown>[];
 
             for (const row of rows) {
@@ -3370,8 +3541,8 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
     /** 按起止 messageId 重建一段时间连续的消息窗口（包含 agent 自己落盘的消息）。 */
     getMessagesBetweenIds(chatId: string, startMessageId: string, endMessageId: string): RecentMessageEntry[] {
-        const start = this.getMessageById(chatId, startMessageId);
-        const end = this.getMessageById(chatId, endMessageId);
+        const start = this.getMessageById(chatId, startMessageId, { includeRecalled: true });
+        const end = this.getMessageById(chatId, endMessageId, { includeRecalled: true });
         if (!start || !end) {
             log.debug("getMessagesBetweenIds: boundary not found", {
                 chatId,
@@ -3389,6 +3560,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
              FROM message_log
              WHERE chat_id = ?
+               AND recalled = 0
                AND timestamp >= ?
                AND timestamp <= ?
              ORDER BY timestamp ASC, rowid ASC`

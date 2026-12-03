@@ -332,6 +332,109 @@ export class DiscordAdapter implements PlatformAdapter {
             if (this.client !== client) return;
             this.handleIncomingMessage(message);
         });
+        client.on("messageDelete", (message: any) => {
+            if (this.client !== client) return;
+            this.handleDeletedMessage(message);
+        });
+        client.on("messageDeleteBulk", (messages: any, channel?: any) => {
+            if (this.client !== client) return;
+            this.handleDeletedMessageBulk(messages, channel);
+        });
+    }
+
+    private resolveDeletedMessageChatId(messageOrChannel: any, fallbackChannel?: any): string | undefined {
+        const channelId = String(
+            messageOrChannel?.channelId
+            ?? messageOrChannel?.channel?.id
+            ?? fallbackChannel?.id
+            ?? messageOrChannel?.id
+            ?? "",
+        ).trim();
+        if (!channelId) return undefined;
+        const isDM = messageOrChannel?.channel?.isDMBased?.() ?? fallbackChannel?.isDMBased?.() ?? false;
+        if (isDM) return composeChatId("discord", channelId);
+        const guildId = String(
+            messageOrChannel?.guildId
+            ?? messageOrChannel?.guild?.id
+            ?? messageOrChannel?.channel?.guildId
+            ?? messageOrChannel?.channel?.guild?.id
+            ?? fallbackChannel?.guildId
+            ?? fallbackChannel?.guild?.id
+            ?? "",
+        ).trim();
+        return guildId ? composeChatId("discord", guildId, channelId) : composeChatId("discord", channelId);
+    }
+
+    private handleDeletedMessage(message: any): void {
+        if (message?.author?.id && message.author.id === this.selfUserId) return;
+        const messageId = String(message?.id ?? "").trim();
+        if (!messageId) return;
+        const chatId = this.resolveDeletedMessageChatId({
+            channelId: message?.channelId,
+            channel: message?.channel,
+            guildId: message?.guildId,
+            guild: message?.guild,
+        });
+        const authorRawId = message?.author?.id ? String(message.author.id).trim() : "";
+        const timestamp = new Date().toISOString();
+        this.nc.push({
+            type: "nc.message_recalled",
+            scene: "discord",
+            ...(chatId ? { chatId } : {}),
+            messageId,
+            messageIds: [messageId],
+            timestamp,
+            payload: {
+                scene: "discord",
+                ...(chatId ? { chatId } : {}),
+                messageIds: [messageId],
+                ...(authorRawId ? { authorId: composeChatId("discord", authorRawId) } : {}),
+                timestamp,
+            },
+        } as never);
+    }
+
+    private handleDeletedMessageBulk(messages: any, channel?: any): void {
+        const items: any[] = typeof messages?.values === "function"
+            ? [...messages.values()]
+            : Array.isArray(messages)
+                ? messages
+                : [];
+        const messageIds: string[] = [];
+        let firstMessage: any;
+        for (const item of items) {
+            if (item?.author?.id && item.author.id === this.selfUserId) continue;
+            const id = String(item?.id ?? item ?? "").trim();
+            if (!id) continue;
+            if (!firstMessage && item && typeof item === "object") firstMessage = item;
+            messageIds.push(id);
+        }
+        if (messageIds.length === 0) return;
+        const chatId = this.resolveDeletedMessageChatId(
+            firstMessage
+                ? {
+                    channelId: firstMessage.channelId,
+                    channel: firstMessage.channel,
+                    guildId: firstMessage.guildId,
+                    guild: firstMessage.guild,
+                }
+                : {},
+            channel,
+        );
+        const timestamp = new Date().toISOString();
+        this.nc.push({
+            type: "nc.message_recalled",
+            scene: "discord",
+            ...(chatId ? { chatId } : {}),
+            messageIds,
+            timestamp,
+            payload: {
+                scene: "discord",
+                ...(chatId ? { chatId } : {}),
+                messageIds,
+                timestamp,
+            },
+        } as never);
     }
 
     private handleIncomingMessage(message: any): void {

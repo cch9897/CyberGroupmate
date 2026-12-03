@@ -675,6 +675,8 @@ export interface MessageLogEntry {
     mediaInfo?: string;
     /** 消息到达时是否被全局访问控制拦截 */
     accessControlBlocked?: boolean;
+    /** 消息是否已被撤回/删除 */
+    recalled?: boolean;
 }
 
 export interface RecentMessageEntry {
@@ -692,6 +694,8 @@ export interface RecentMessageEntry {
     mediaInfo?: string;
     /** 消息到达时是否被全局访问控制拦截 */
     accessControlBlocked?: boolean;
+    /** 消息是否已被撤回/删除 */
+    recalled?: boolean;
 }
 
 // ─── MemoryStoreV2 接口 ───
@@ -925,9 +929,11 @@ export interface IMemoryStoreV2 {
     todoRemove(chatId: string, key: string): void;
 
     /** 按 messageId 查询单条消息（用于获取不在上下文窗口中的被回复消息） */
-    getMessageById(chatId: string, messageId: string): RecentMessageEntry | null;
+    getMessageById(chatId: string, messageId: string, options?: { includeRecalled?: boolean }): RecentMessageEntry | null;
     getMessagesByIds(chatId: string, messageIds: string[]): RecentMessageEntry[];
     getMessagesBetweenIds(chatId: string, startMessageId: string, endMessageId: string): RecentMessageEntry[];
+    markMessagesRecalled(options: { chatId?: string; messageIds: string[]; platform?: string }): Array<{ chatId: string; messageId: string }>;
+    isMessageRecalled(chatId: string, messageId: string): boolean;
 
     /**
      * 对指定群组进行反思总结

@@ -410,6 +410,7 @@ export class OneBotAdapter implements PlatformAdapter {
     private readonly platformBannedChats = new Map<string, number>();
     /** 最近消息摘要缓存：`${chatId}:${messageId}` 或 `id:${messageId}` → 消息摘要（用于快速解析引用回复与表态归属） */
     private readonly recentMessageMetaCache = new Map<string, OneBotCachedMessageMeta>();
+    private readonly recalledMessageKeys = new Set<string>();
     private static readonly RECENT_MESSAGE_CACHE_LIMIT = 2000;
     /** in-flight 去重：同 ID 并发 fetch 时复用 promise，完成后从 map 删除 */
     private readonly inflightGroupNameFetch = new Map<string, Promise<string | undefined>>();
@@ -960,9 +961,35 @@ export class OneBotAdapter implements PlatformAdapter {
         setBounded(`id:${cleanId}`);
     }
 
+    private evictRecalledMessageMeta(chatId: string, messageId: string): void {
+        const cleanId = messageId.trim();
+        if (!cleanId) return;
+        this.recentMessageMetaCache.delete(`${chatId}:${cleanId}`);
+        this.recentMessageMetaCache.delete(`id:${cleanId}`);
+        const addBounded = (key: string) => {
+            if (this.recalledMessageKeys.has(key)) this.recalledMessageKeys.delete(key);
+            this.recalledMessageKeys.add(key);
+            while (this.recalledMessageKeys.size > OneBotAdapter.RECENT_MESSAGE_CACHE_LIMIT * 2) {
+                const oldest = this.recalledMessageKeys.values().next().value;
+                if (oldest === undefined) break;
+                this.recalledMessageKeys.delete(oldest);
+            }
+        };
+        addBounded(`${chatId}:${cleanId}`);
+        addBounded(`id:${cleanId}`);
+    }
+
+    private isRecalledMessage(chatId: string | undefined, messageId: string): boolean {
+        const cleanId = messageId.trim();
+        if (!cleanId) return false;
+        if (chatId) return this.recalledMessageKeys.has(`${chatId}:${cleanId}`);
+        return this.recalledMessageKeys.has(`id:${cleanId}`);
+    }
+
     private lookupCachedMessageMeta(chatId: string | undefined, messageId: string): OneBotCachedMessageMeta | undefined {
         const cleanId = messageId.trim();
         if (!cleanId) return undefined;
+        if (this.isRecalledMessage(chatId, cleanId)) return undefined;
         if (chatId) {
             const byChat = this.recentMessageMetaCache.get(`${chatId}:${cleanId}`);
             if (byChat) return byChat;
@@ -1202,6 +1229,9 @@ export class OneBotAdapter implements PlatformAdapter {
     }
 
     private async getMessage(messageId: string): Promise<unknown> {
+        if (this.isRecalledMessage(undefined, messageId)) {
+            throw new Error(`消息 ${messageId} 已被发送者撤回`);
+        }
         const id = /^-?\d+$/.test(messageId) ? Number(messageId) : messageId;
         const result = await this.callAction("get_msg", { message_id: id }) as Record<string, unknown>;
         const data = (result?.data ?? result) as Record<string, unknown>;
@@ -1235,7 +1265,15 @@ export class OneBotAdapter implements PlatformAdapter {
                     : Array.isArray((result as Record<string, unknown>)?.data)
                         ? (result as Record<string, unknown>).data as unknown[]
                         : [];
-        const sorted = [...unwrapped].sort((left, right) =>
+        const visible = unwrapped.filter((item) => {
+            if (!item || typeof item !== "object") return false;
+            const rec = item as Record<string, unknown>;
+            if (rec.recalled === true) return false;
+            const msgId = String(rec.message_id ?? rec.real_id ?? "").trim();
+            if (msgId && this.isRecalledMessage(chatId, msgId)) return false;
+            return true;
+        });
+        const sorted = [...visible].sort((left, right) =>
             Number((left as Record<string, unknown>)?.time ?? 0) - Number((right as Record<string, unknown>)?.time ?? 0)
         );
         return Promise.all(sorted.map(item =>
@@ -2593,53 +2631,41 @@ export class OneBotAdapter implements PlatformAdapter {
         const recalledMsgId = String(rec.message_id ?? "").trim();
         const authorId = String(rec.user_id ?? "");
         const operatorId = String(rec.operator_id ?? authorId);
-        if (!recalledMsgId || !authorId || operatorId === selfId) return;
+        if (!recalledMsgId || !authorId) return;
 
         const isGroup = noticeType === "group_recall";
         const groupId = isGroup ? String(rec.group_id ?? "") : "";
         if (isGroup && !groupId) return;
 
-        (async () => {
-            const chatId = isGroup
-                ? composeChatId("onebot", `group:${groupId}`)
-                : composeChatId("onebot", `private:${authorId}`);
-            const authorName = await this.fetchMentionDisplayName(authorId, isGroup ? groupId : undefined) ?? authorId;
-            const operatorName = operatorId && operatorId !== authorId
-                ? (await this.fetchMentionDisplayName(operatorId, isGroup ? groupId : undefined) ?? operatorId)
-                : authorName;
-            const chatTitle = isGroup
-                ? await this.fetchGroupName(groupId) ?? groupId
-                : await this.fetchUserNickname(authorId) ?? authorName;
-            const cached = this.lookupCachedMessageMeta(chatId, recalledMsgId);
-            const text = operatorId && operatorId !== authorId
-                ? `[🗑 消息撤回] ${operatorName} 撤回了 ${authorName} 的消息 #${recalledMsgId}`
-                : `[🗑 消息撤回] ${authorName} 撤回了一条消息 #${recalledMsgId}`;
-            const timestamp = new Date((event.time ?? Math.floor(Date.now() / 1000)) * 1000).toISOString();
-            const messageId = `recall_${event.time ?? Date.now()}_${recalledMsgId}`;
+        const chatId = isGroup
+            ? composeChatId("onebot", `group:${groupId}`)
+            : composeChatId("onebot", `private:${authorId}`);
+        this.evictRecalledMessageMeta(chatId, recalledMsgId);
+        if (operatorId === selfId) return;
 
-            this.emitSyntheticGroupOrPrivateEvent({
+        const timestamp = new Date((event.time ?? Math.floor(Date.now() / 1000)) * 1000).toISOString();
+        this.nc.push({
+            type: "nc.message_recalled",
+            scene: "onebot",
+            chatId,
+            messageId: recalledMsgId,
+            messageIds: [recalledMsgId],
+            userId: composeChatId("onebot", operatorId || authorId),
+            timestamp,
+            payload: {
+                scene: "onebot",
                 chatId,
-                isGroup,
-                actorRawId: operatorId || authorId,
-                displayName: operatorName,
-                chatTitle,
-                text,
-                messageId,
+                messageIds: [recalledMsgId],
+                authorId: composeChatId("onebot", authorId),
+                operatorId: operatorId ? composeChatId("onebot", operatorId) : undefined,
                 timestamp,
-                replyToMessageId: recalledMsgId,
-                replyTo: cached?.displayName ?? authorName,
-                replyToUserId: cached?.userId ?? composeChatId("onebot", authorId),
-                replyToText: cached?.text,
-                mentionsAgent: false,
                 platformData: {
                     originalType: `notice.${noticeType}`,
                     recalledMessageId: recalledMsgId,
                     authorUserId: authorId,
                     operatorUserId: operatorId || undefined,
                 },
-            });
-        })().catch(err => {
-            log.warn("处理消息撤回事件失败", { error: String(err) });
+            },
         });
     }
 
@@ -2984,6 +3010,7 @@ export class OneBotAdapter implements PlatformAdapter {
         repliedToAgent?: boolean;
     }> {
         if (!replyToMessageId) return {};
+        if (this.isRecalledMessage(chatId, replyToMessageId)) return {};
         const selfCompositeId = composeChatId("onebot", String(this.config.selfId));
         const inlineQq = replySegmentData?.qq != null ? String(replySegmentData.qq).trim() : "";
         const inlineText = typeof replySegmentData?.text === "string" ? replySegmentData.text.trim() : "";

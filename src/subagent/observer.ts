@@ -209,6 +209,47 @@ export class Observer {
     }
 
     /**
+     * 从 Q2 buffer 中移除已撤回的消息并重算 engagement
+     */
+    removeMessages(messageIds: ReadonlySet<string>): number {
+        if (messageIds.size === 0 || this.buffer.length === 0) return 0;
+
+        let removed = 0;
+        const removedTimestamps = new Set<number>();
+        this.buffer = this.buffer.filter((item) => {
+            const id = String(item.event.messageId ?? item.event.id ?? item.event._id ?? "").trim();
+            if (id && messageIds.has(id)) {
+                removed++;
+                removedTimestamps.add(item.timestamp);
+                const text = String(item.event.text ?? item.event.message ?? "");
+                if (this.config.mentionKeywords.some((kw) => text.includes(kw))) {
+                    this.mentionCount = Math.max(0, this.mentionCount - 1);
+                }
+                return false;
+            }
+            return true;
+        });
+
+        if (removed > 0) {
+            this.totalMessageCount = Math.max(0, this.totalMessageCount - removed);
+            if (removedTimestamps.size > 0) {
+                this.messageTimestamps = this.messageTimestamps.filter((m) => !removedTimestamps.has(m.timestamp));
+            }
+            const now = Date.now();
+            this.cleanExpired(now);
+            this.cachedEngagement = this.calculateEngagement(now);
+            log.debug("removeMessages (recalled)", {
+                chatId: this.chatId,
+                removed,
+                bufferSize: this.buffer.length,
+                engagement: this.cachedEngagement,
+            });
+        }
+
+        return removed;
+    }
+
+    /**
      * 清空 buffer（attend 后调用）
      */
     clearBuffer(): void {

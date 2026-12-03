@@ -166,6 +166,26 @@ export class RecordingPipeline extends EventEmitter {
     }
 
     /**
+     * 从尚未 flush 的消息缓冲中移除已撤回的消息
+     */
+    removeMessages(messageIds: ReadonlySet<string>, chatId?: string): number {
+        if (messageIds.size === 0 || this.buffer.length === 0) return 0;
+        const before = this.buffer.length;
+        this.buffer = this.buffer.filter(
+            (msg) => !(messageIds.has(msg.id) && (!chatId || String(msg.chatId) === chatId)),
+        );
+        const removed = before - this.buffer.length;
+        if (removed > 0 && this.buffer.length === 0) {
+            if (this.silenceTimer) {
+                clearTimeout(this.silenceTimer);
+                this.silenceTimer = null;
+            }
+            this.isEagerMode = false;
+        }
+        return removed;
+    }
+
+    /**
      * 强信号检测
      */
     private hasStrongSignal(msg: Message): boolean {
@@ -243,16 +263,24 @@ export class RecordingPipeline extends EventEmitter {
         this.isFlushing = true;
         // 批次上限：单次最多处理 maxFlushBatch 条，其余留在 buffer 下轮排空。
         // 输出∝消息数、decode ~40-80 tok/s，批次过大 cluster 必撞超时——封顶从根上锁死单次输出体积。
-        const messages = this.buffer.slice(0, this.maxFlushBatch);
+        const rawBatch = this.buffer.slice(0, this.maxFlushBatch);
         this.buffer = this.buffer.slice(this.maxFlushBatch);
         this.isEagerMode = false;  // 每次 flush 后重置
+        const messages = this.memory?.isMessageRecalled
+            ? rawBatch.filter((m) => !this.memory!.isMessageRecalled(String(m.chatId), m.id))
+            : rawBatch;
         const clusterOnly = options?.clusterOnly ?? false;
 
-        log.info("flush 开始", { messageCount: messages.length, remaining: this.buffer.length, clusterOnly });
-        this.emit("flush:start", messages.length);
+        if (messages.length > 0) {
+            log.info("flush 开始", { messageCount: messages.length, remaining: this.buffer.length, clusterOnly });
+            this.emit("flush:start", messages.length);
+        }
 
         let hadError = false;
         try {
+            if (messages.length === 0) {
+                return;
+            }
             // ─── Step 1: 话题聚类 ───
             const groupedByChat = this.groupByChat(messages);
 
@@ -278,13 +306,29 @@ export class RecordingPipeline extends EventEmitter {
                     ? { topics: [] } as TopicSummaryTriageResult
                     : await this.llmTopicSummaryTriage(chatMessages, clustering, chatId, messageContext);
 
+                // 若在异步 LLM 聚类/Triage 期间部分或全部消息被撤回，落盘与发布信号前再次剔除
+                const liveChatMessages = this.memory?.isMessageRecalled
+                    ? chatMessages.filter((m) => !this.memory!.isMessageRecalled(String(chatId), m.id))
+                    : chatMessages;
+                if (liveChatMessages.length === 0) {
+                    log.info("flush 跳过：本批次群消息已在聚类期间全部撤回", { chatId });
+                    continue;
+                }
+                const liveIds = new Set(liveChatMessages.map((m) => m.id));
+                const liveClustering = liveChatMessages.length === chatMessages.length
+                    ? clustering
+                    : {
+                        ...clustering,
+                        assignments: clustering.assignments.filter((a) => liveIds.has(a.messageId)),
+                    };
+
                 // ─── Step 3: 更新 TopicRegistry ───
                 const {
                     topics: updatedTopics,
                     signalReadyTopics,
                     clusterIdMap,
                     topicMessagesById,
-                } = this.updateRegistry(chatId, chatMessages, clustering, triageResult, messageContext.formattedMessagesById);
+                } = this.updateRegistry(chatId, liveChatMessages, liveClustering, triageResult, messageContext.formattedMessagesById);
 
                 // ─── Step 4: Memory V2 写入 ───
                 if (this.memory) {
@@ -321,7 +365,7 @@ export class RecordingPipeline extends EventEmitter {
                         }
 
                         // 批量写入原始消息到 message_log
-                        mem.storeMessageBatch(chatMessages.map(m => ({
+                        mem.storeMessageBatch(liveChatMessages.map(m => ({
                             messageId: m.id,
                             chatId: String(m.chatId),
                             userId: ensureCompositeId(platform, String(m.senderId)),
@@ -335,7 +379,7 @@ export class RecordingPipeline extends EventEmitter {
                         })));
 
                         // 更新参与者身份信息 + 群内画像统计
-                        for (const m of chatMessages) {
+                        for (const m of liveChatMessages) {
                             const ts = new Date(m.timestamp).toISOString();
                             if (!seenUsers.has(m.senderId)) {
                                 seenUsers.add(m.senderId);

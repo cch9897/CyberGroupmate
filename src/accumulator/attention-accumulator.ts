@@ -329,6 +329,73 @@ export class AttentionAccumulator {
         }
     }
 
+    /**
+     * 从待释放注意力队列与暂存缓冲中剔除由已撤回消息触发的条目，并清理快照中的已撤回消息。
+     */
+    removeRecalledMessages(chatId: string, messageIds: ReadonlySet<string>): number {
+        if (messageIds.size === 0) return 0;
+
+        const pruneList = (items: AttentionItem[]): { next: AttentionItem[]; removed: number } => {
+            let removed = 0;
+            const next = items.filter((item) => {
+                if (item.chatId !== chatId) return true;
+                if (item.source === "DIRECT_ADDRESS" && item.payload && typeof item.payload === "object") {
+                    const payload = item.payload as {
+                        event?: { messageId?: unknown };
+                        queueEntry?: {
+                            directAddressMessageIds?: string[];
+                            recentMessages?: Array<{ messageId?: string }>;
+                        };
+                    };
+                    if (payload.queueEntry?.recentMessages) {
+                        payload.queueEntry.recentMessages = payload.queueEntry.recentMessages.filter(
+                            (m) => !m?.messageId || !messageIds.has(String(m.messageId)),
+                        );
+                    }
+                    if (Array.isArray(payload.queueEntry?.directAddressMessageIds)) {
+                        const hadIds = payload.queueEntry.directAddressMessageIds.length > 0;
+                        payload.queueEntry.directAddressMessageIds = payload.queueEntry.directAddressMessageIds.filter(
+                            (id) => !messageIds.has(String(id)),
+                        );
+                        if (hadIds && payload.queueEntry.directAddressMessageIds.length === 0) {
+                            removed++;
+                            return false;
+                        }
+                    }
+                    const eventMsgId = payload.event?.messageId != null
+                        ? String(payload.event.messageId).trim()
+                        : "";
+                    if (eventMsgId && messageIds.has(eventMsgId)) {
+                        removed++;
+                        return false;
+                    }
+                }
+                return true;
+            });
+            return { next, removed };
+        };
+
+        const pendingRes = pruneList(this.pending);
+        this.pending = pendingRes.next;
+        if (this.pending.length === 0) {
+            this.windowStartedAt = null;
+        }
+
+        let blockedRemoved = 0;
+        const parked = this.blockedBuffer.get(chatId);
+        if (parked && parked.length > 0) {
+            const parkedRes = pruneList(parked);
+            blockedRemoved = parkedRes.removed;
+            if (parkedRes.next.length > 0) {
+                this.blockedBuffer.set(chatId, parkedRes.next);
+            } else {
+                this.blockedBuffer.delete(chatId);
+            }
+        }
+
+        return pendingRes.removed + blockedRemoved;
+    }
+
     flush(now: number = Date.now()): AttentionSet | null {
         if (this.pending.length === 0 && this.signalPool.length === 0) {
             return null;

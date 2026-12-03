@@ -3,6 +3,7 @@ export const SEND_INTERRUPTED_MARKER = "__CGM_SEND_INTERRUPTED__";
 export interface PendingMessageSignal {
     getVersion(): number;
     getPendingCount(): number;
+    getPendingRecallCount?(): number;
     onChange(listener: () => void): () => void;
     waitForChange(sinceVersion: number, timeoutMs: number): Promise<boolean>;
 }

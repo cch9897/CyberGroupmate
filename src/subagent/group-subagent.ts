@@ -397,6 +397,18 @@ export class GroupSubagent extends EventEmitter {
     }
 
     /**
+     * 处理消息撤回：同步清理 Observer、RecordingPipeline、TopicRegistry 与 CodeActExecutor 中的待处理状态
+     */
+    onMessagesRecalled(messageIds: ReadonlySet<string>): void {
+        if (messageIds.size === 0) return;
+        this.observer.removeMessages(messageIds);
+        this.recordingPipeline?.removeMessages(messageIds, this.chatId);
+        this.topicRegistry.removeMessages(this.chatId, messageIds);
+        const executor = this.codeActExecutor as { onMessagesRecalled?: (ids: ReadonlySet<string>) => void } | null;
+        executor?.onMessagesRecalled?.(messageIds);
+    }
+
+    /**
      * 释放资源
      */
     dispose(): void {

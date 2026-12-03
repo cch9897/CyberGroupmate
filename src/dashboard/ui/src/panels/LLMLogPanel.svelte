@@ -248,6 +248,61 @@
     sendCommand({ type: "llm:cancel", callId });
   }
 
+  let failedImageKeys = {};
+
+  function formatImageSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function isValidInlineDataImageUrl(url) {
+    if (typeof url !== "string" || !url.startsWith("data:image/")) return false;
+    const match = url.match(/^data:image\/[a-zA-Z0-9.+-]+;base64,(.+)$/s);
+    if (!match) return false;
+    const payload = match[1].replace(/\s+/g, "");
+    return payload.length >= 4 && /^[A-Za-z0-9+/]+={0,2}$/.test(payload);
+  }
+
+  function resolveMessageImageItem(url, preview) {
+    const rawUrl = typeof url === "string" ? url : "";
+    const mimeMatch = rawUrl.match(/^data:([^;,]+)/);
+    const mimeFromUrl = mimeMatch ? mimeMatch[1] : "";
+    const omittedMatch = rawUrl.match(/<omitted\s+([^>]+)>/i);
+
+    if (preview?.id) {
+      const mime = preview.mimeType || mimeFromUrl || "image";
+      const sizeText = formatImageSize(preview.sizeBytes);
+      return {
+        src: apiBase(`/llm-logs/images/${encodeURIComponent(preview.id)}`),
+        label: sizeText ? `${mime} · ${sizeText}` : mime,
+        unavailableReason: null,
+      };
+    }
+    if (/^https?:\/\//i.test(rawUrl)) {
+      return { src: rawUrl, label: "URL", unavailableReason: null };
+    }
+    if (rawUrl.startsWith("/api/")) {
+      return { src: apiBase(rawUrl.slice(4)), label: mimeFromUrl || "image", unavailableReason: null };
+    }
+    if (isValidInlineDataImageUrl(rawUrl)) {
+      return { src: rawUrl, label: mimeFromUrl || "image", unavailableReason: null };
+    }
+    const labelBase = mimeFromUrl || "image";
+    const label = omittedMatch ? `${labelBase} · ${omittedMatch[1]}` : labelBase;
+    return {
+      src: null,
+      label,
+      unavailableReason: "图片未缓存在内存中（可能为旧日志或体积超限）",
+    };
+  }
+
+  function markImagePreviewFailed(key) {
+    if (failedImageKeys[key]) return;
+    failedImageKeys = { ...failedImageKeys, [key]: true };
+  }
+
   const REASON_LABELS = {
     rate_limit: "限流",
     server_error: "服务器错误",
@@ -734,21 +789,29 @@
               {/if}
               {#if m.imageCount > 0}
                 <div class="llm-detail-msg-images">
-                  {#each m.imageUrls || [] as url}
-                    {@const isData = url.startsWith("data:")}
-                    {@const label = isData
-                      ? url.split(";")[0].replace("data:", "")
-                      : "URL"}
-                    <span class="llm-img-hover-wrap">
+                  {#each m.imageUrls || [] as url, imgIdx}
+                    {@const imgInfo = resolveMessageImageItem(url, m.imagePreviews?.[imgIdx])}
+                    {@const imgKey = `${selectedEntry.callId}:${mi}:${imgIdx}:${imgInfo.src || url}`}
+                    {@const imgFailed = !!failedImageKeys[imgKey]}
+                    <span class="llm-img-hover-wrap" class:is-unavailable={!imgInfo.src || imgFailed}>
                       <span class="badge badge-sm badge-outline"
-                        ><i class="fa-solid fa-image"></i> {label}</span
+                        ><i class="fa-solid fa-image"></i> {imgInfo.label}</span
                       >
-                      <img
-                        class="llm-img-preview"
-                        src={url}
-                        alt="preview"
-                        loading="lazy"
-                      />
+                      {#if imgInfo.src && !imgFailed}
+                        <img
+                          class="llm-img-preview"
+                          src={imgInfo.src}
+                          alt="preview"
+                          loading="lazy"
+                          referrerpolicy="no-referrer"
+                          onerror={() => markImagePreviewFailed(imgKey)}
+                        />
+                      {:else}
+                        <span class="llm-img-preview llm-img-preview-fallback">
+                          <i class="fa-regular fa-image"></i>
+                          <span>{imgFailed ? "图片预览加载失败或缓存已过期" : imgInfo.unavailableReason}</span>
+                        </span>
+                      {/if}
                     </span>
                   {/each}
                 </div>
@@ -1511,6 +1574,24 @@
 
   .llm-img-hover-wrap:hover .llm-img-preview {
     display: block;
+  }
+
+  .llm-img-hover-wrap.is-unavailable .badge {
+    opacity: 0.72;
+  }
+
+  .llm-img-preview-fallback {
+    padding: 0.45rem 0.65rem;
+    font-size: 0.72rem;
+    white-space: nowrap;
+    color: color-mix(in srgb, var(--color-base-content) 75%, transparent);
+    pointer-events: none;
+  }
+
+  .llm-img-hover-wrap:hover .llm-img-preview-fallback {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
   }
 
   .llm-detail-error {

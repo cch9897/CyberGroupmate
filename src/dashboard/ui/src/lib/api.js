@@ -6,6 +6,7 @@
 
 const params = new URLSearchParams(location.search);
 const TOKEN = params.get('token') || '';
+const ENCODED_TOKEN = encodeURIComponent(TOKEN);
 const API = '/api';
 
 /**
@@ -18,7 +19,7 @@ const API = '/api';
  */
 export async function api(path, opts = {}) {
   const sep = path.includes('?') ? '&' : '?';
-  const url = `${API}${path}${sep}token=${TOKEN}`;
+  const url = `${API}${path}${sep}token=${ENCODED_TOKEN}`;
   const res = await fetch(url, {
     ...opts,
     headers: { 'Content-Type': 'application/json', ...opts.headers },
@@ -34,5 +35,5 @@ export function getToken() {
 /** Returns a full API URL for the given path (useful for img src, etc.) */
 export function apiBase(path = '') {
   const sep = path.includes('?') ? '&' : '?';
-  return `${API}${path}${sep}token=${TOKEN}`;
+  return `${API}${path}${sep}token=${ENCODED_TOKEN}`;
 }

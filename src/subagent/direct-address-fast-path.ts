@@ -51,7 +51,7 @@ export interface DirectAddressFastPathDeps {
     subagentManager: Pick<SubagentManager, "get" | "getOrCreate">;
     ensureExecutor: (chatId: string) => ExecutorLike;
     memory: Pick<IMemoryStoreV2, "getGroupModel" | "getProfilesForChat" | "getPersonIdentity" | "getRecentMessages">
-        & Partial<Pick<IMemoryStoreV2, "getPersonProfile">>;
+        & Partial<Pick<IMemoryStoreV2, "getPersonProfile" | "isMessageRecalled">>;
     globalState?: Pick<GlobalState, "recordDispatchedSubagentTask">;
     accumulator?: Pick<AttentionAccumulator, "markActioned">;
     hasActivePostTaskWindow?: (chatId: string) => boolean;
@@ -124,6 +124,25 @@ export class DirectAddressFastPath {
         this.pendingByChat.delete(chatId);
     }
 
+    /**
+     * 从防抖窗口中剔除已撤回的消息；若本轮直达突发中的所有目标消息均已撤回，则取消派发。
+     * @returns 是否取消了整个待触发直达任务
+     */
+    removeRecalledMessages(chatId: string, messageIds: ReadonlySet<string>): boolean {
+        const burst = this.pendingByChat.get(chatId);
+        if (!burst || messageIds.size === 0) return false;
+        const hadIds = burst.messageIds.size > 0;
+        for (const id of messageIds) {
+            burst.messageIds.delete(id);
+        }
+        if (hadIds && burst.messageIds.size === 0) {
+            this.cancel(chatId);
+            log.info("direct fast-path cancelled: target message(s) recalled", { chatId });
+            return true;
+        }
+        return false;
+    }
+
     /** 释放所有定时器 */
     dispose(): void {
         for (const burst of this.pendingByChat.values()) {
@@ -142,6 +161,18 @@ export class DirectAddressFastPath {
         if (!burst) return;
         if (burst.timer) clearTimeout(burst.timer);
         this.pendingByChat.delete(chatId);
+
+        if (burst.messageIds.size > 0 && this.deps.memory.isMessageRecalled) {
+            for (const id of [...burst.messageIds]) {
+                if (this.deps.memory.isMessageRecalled(chatId, id)) {
+                    burst.messageIds.delete(id);
+                }
+            }
+            if (burst.messageIds.size === 0) {
+                log.info("direct fast-path skipped on flush: all target messages recalled", { chatId });
+                return;
+            }
+        }
 
         // 若防抖期间 post-task window 已打开，则避免重复派发
         if (this.deps.hasActivePostTaskWindow?.(chatId)) {

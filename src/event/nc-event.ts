@@ -47,6 +47,100 @@ export interface NCMessageEventPayload {
     platformData?: Record<string, unknown>;
 }
 
+export interface NCMessageRecalledEventPayload {
+    type: "message_recalled";
+    scene: string;
+    chatId?: string;
+    messageIds: string[];
+    authorId?: string;
+    operatorId?: string;
+    timestamp: string;
+}
+
+export function normalizeMessageRecalledEvent(event: NotificationEvent): NCMessageRecalledEventPayload | null {
+    if (event.type === "nc.message_recalled" || event.type === "im.message_recalled") {
+        const payload = (event.payload ?? {}) as Record<string, unknown>;
+        const scene = String(event.scene ?? payload.scene ?? event.platform ?? payload.platform ?? "").trim();
+        if (!scene) return null;
+
+        const rawChatId = event.chatId ?? payload.chatId;
+        const chatId = rawChatId !== undefined && rawChatId !== null && String(rawChatId).trim()
+            ? String(rawChatId).trim()
+            : undefined;
+
+        const collectedIds: string[] = [];
+        const rawList = Array.isArray(event.messageIds)
+            ? event.messageIds
+            : Array.isArray(payload.messageIds)
+                ? payload.messageIds
+                : undefined;
+        if (rawList) {
+            for (const item of rawList) {
+                const id = String(item ?? "").trim();
+                if (id) collectedIds.push(id);
+            }
+        }
+        const singleId = event.messageId ?? payload.messageId;
+        if (singleId !== undefined && singleId !== null) {
+            const id = String(singleId).trim();
+            if (id) collectedIds.push(id);
+        }
+
+        const messageIds = [...new Set(collectedIds)];
+        if (messageIds.length === 0) return null;
+
+        const authorRaw = event.authorId ?? payload.authorId;
+        const operatorRaw = event.operatorId ?? payload.operatorId ?? event.userId ?? payload.userId;
+
+        return {
+            type: "message_recalled",
+            scene,
+            ...(chatId ? { chatId } : {}),
+            messageIds,
+            ...(authorRaw !== undefined && String(authorRaw).trim() ? { authorId: String(authorRaw).trim() } : {}),
+            ...(operatorRaw !== undefined && String(operatorRaw).trim() ? { operatorId: String(operatorRaw).trim() } : {}),
+            timestamp: String(event.timestamp ?? payload.timestamp ?? event._ts ?? new Date().toISOString()),
+        };
+    }
+
+    if (event.type === "feishu.message_recalled_v1") {
+        const payload = (event.payload ?? {}) as Record<string, unknown>;
+        const rawMessageId = String(event.messageId ?? payload.message_id ?? payload.messageId ?? "").trim();
+        const normalizedMessageId = rawMessageId.startsWith("feishu:")
+            ? rawMessageId.slice("feishu:".length)
+            : rawMessageId;
+        if (!normalizedMessageId) return null;
+
+        const rawChatId = event.chatId ?? payload.chat_id ?? payload.chatId;
+        let chatId: string | undefined;
+        if (rawChatId !== undefined && rawChatId !== null) {
+            const trimmedChat = String(rawChatId).trim();
+            if (trimmedChat.startsWith("feishu:oc_")) {
+                chatId = trimmedChat;
+            } else if (trimmedChat.startsWith("oc_")) {
+                chatId = `feishu:${trimmedChat}`;
+            }
+        }
+
+        const operatorRaw = event.operatorId ?? payload.operatorId ?? payload.operator_id;
+        const recallTimeMs = Number(payload.recall_time);
+        const timestamp = Number.isFinite(recallTimeMs) && recallTimeMs > 0
+            ? new Date(recallTimeMs).toISOString()
+            : String(event._ts ?? new Date().toISOString());
+
+        return {
+            type: "message_recalled",
+            scene: "feishu",
+            ...(chatId ? { chatId } : {}),
+            messageIds: [normalizedMessageId],
+            ...(operatorRaw !== undefined && String(operatorRaw).trim() ? { operatorId: String(operatorRaw).trim() } : {}),
+            timestamp,
+        };
+    }
+
+    return null;
+}
+
 export function normalizeMessageEvent(event: NotificationEvent): NCMessageEventPayload | null {
     if (event.type === "nc.message" || event.type === "im.message") {
         const payload = (event.payload ?? {}) as Record<string, unknown>;

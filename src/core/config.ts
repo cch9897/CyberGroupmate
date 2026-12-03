@@ -8,7 +8,7 @@
  *   llm_routing: 按组件路由到指定 profile
  */
 
-import { readFileSync, existsSync, writeFileSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, statSync } from "node:fs";
 import { parse as parseYAML, stringify as stringifyYAML } from "yaml";
 import { clearAllPools } from "./llm-pool.js";
 
@@ -694,20 +694,56 @@ const DEFAULT_PRIVACY: PrivacyConfig = {
 
 // ─── 配置加载 ───
 
+const CONFIG_STAT_CHECK_INTERVAL_MS = 1000;
+
 let _cached: AppConfig | null = null;
+let _cachedPath: string | null = null;
+let _cachedMtimeMs: number | null = null;
+let _cachedSize: number | null = null;
+let _lastStatCheckAt = 0;
+
+function statConfigFile(path: string): { mtimeMs: number; size: number } | null {
+    try {
+        const st = statSync(path);
+        return { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+        return null;
+    }
+}
 
 export function loadConfig(configPath?: string, forceReload?: boolean): AppConfig {
-    if (_cached && !forceReload) return _cached;
+    const path = configPath ?? _cachedPath ?? "config.yaml";
+    const now = Date.now();
+
+    if (_cached && !forceReload && (configPath === undefined || _cachedPath === configPath)) {
+        if (now - _lastStatCheckAt < CONFIG_STAT_CHECK_INTERVAL_MS) {
+            return _cached;
+        }
+        _lastStatCheckAt = now;
+        const st = statConfigFile(path);
+        const unchanged = st === null
+            ? (_cachedMtimeMs === null && _cachedSize === null)
+            : (st.mtimeMs === _cachedMtimeMs && st.size === _cachedSize);
+        if (unchanged) {
+            return _cached;
+        }
+        clearAllPools();
+    }
 
     let fileConfig: Record<string, unknown> = {};
-    const path = configPath ?? "config.yaml";
+    const fileStat = existsSync(path) ? statConfigFile(path) : null;
 
-    if (existsSync(path)) {
+    if (fileStat) {
         try {
             const raw = readFileSync(path, "utf-8");
             fileConfig = parseYAML(raw, { merge: true }) ?? {};
         } catch (err) {
             console.error(`[Config] config.yaml 解析错误: ${err instanceof Error ? err.message : err}`);
+            // 热重载期间若 YAML 暂时不合法，保留上一份有效配置，避免覆盖为默认值
+            if (_cached && !forceReload && _cachedPath === path) {
+                _lastStatCheckAt = now;
+                return _cached;
+            }
         }
     }
 
@@ -857,6 +893,10 @@ export function loadConfig(configPath?: string, forceReload?: boolean): AppConfi
     };
 
     _cached = config;
+    _cachedPath = path;
+    _cachedMtimeMs = fileStat?.mtimeMs ?? null;
+    _cachedSize = fileStat?.size ?? null;
+    _lastStatCheckAt = now;
     return config;
 }
 
@@ -920,6 +960,10 @@ export function resolveEmbeddingConfig(config?: AppConfig): EmbeddingConfig | un
 
 export function clearConfigCache(): void {
     _cached = null;
+    _cachedPath = null;
+    _cachedMtimeMs = null;
+    _cachedSize = null;
+    _lastStatCheckAt = 0;
     // Pool 实例与配置绑定，配置变更时需同步清理以保证新 pool 生效
     clearAllPools();
 }

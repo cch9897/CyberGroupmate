@@ -9,6 +9,7 @@ import type { WebSocket } from "ws";
 import type { DashboardDeps, WsEvent } from "./types.js";
 import { createLogger } from "../core/logger.js";
 import { llmEvents, type LLMCallEvent, type LLMResponseEvent, type LLMRetryEvent, cancelLLMCall } from "../core/llm.js";
+import { cacheLLMPreviewDataUri, type LLMPreviewImageRef } from "../core/llm-image-cache.js";
 import { codeActEvents, type CodeActProgressEvent } from "../sandbox/session-runner.js";
 import { contextEvents } from "../context-engine/context-engine.js";
 import type { ContextManifest } from "../context-engine/types.js";
@@ -45,10 +46,22 @@ function sanitizeMessageSummaries(
     const sanitized = summaries.map((m) => {
         const contentPreview = stripLargeBase64Images(m.contentPreview);
         let imageUrls = m.imageUrls;
+        let imagePreviews = m.imagePreviews;
         let urlsChanged = false;
+        let previewsChanged = false;
         if (Array.isArray(m.imageUrls)) {
-            const nextUrls = m.imageUrls.map((url) => {
+            const nextPreviews = Array.isArray(m.imagePreviews)
+                ? [...m.imagePreviews]
+                : new Array<LLMPreviewImageRef | null>(m.imageUrls.length).fill(null);
+            const nextUrls = m.imageUrls.map((url, idx) => {
                 if (url.startsWith("data:image/") && url.length > MAX_INLINE_DATA_IMAGE_LEN) {
+                    if (!nextPreviews[idx]) {
+                        const cached = cacheLLMPreviewDataUri(url);
+                        if (cached) {
+                            nextPreviews[idx] = cached;
+                            previewsChanged = true;
+                        }
+                    }
                     const mimePart = url.split(";")[0];
                     return `${mimePart};base64,[omitted]`;
                 }
@@ -61,13 +74,15 @@ function sanitizeMessageSummaries(
                 }
             }
             if (urlsChanged) imageUrls = nextUrls;
+            if (previewsChanged) imagePreviews = nextPreviews;
         }
-        if (contentPreview !== m.contentPreview || urlsChanged) {
+        if (contentPreview !== m.contentPreview || urlsChanged || previewsChanged) {
             changed = true;
             return {
                 ...m,
                 contentPreview,
                 ...(imageUrls !== undefined ? { imageUrls } : {}),
+                ...(imagePreviews !== undefined ? { imagePreviews } : {}),
             };
         }
         return m;
@@ -114,7 +129,7 @@ export class LLMLogBuffer {
     }
 
     /** 添加新的 LLM 调用记录 */
-    addCall(data: LLMCallEvent): void {
+    addCall(data: LLMCallEvent): LLMLogEntry {
         const entry: LLMLogEntry = {
             callId: data.callId,
             caller: data.caller,
@@ -141,6 +156,7 @@ export class LLMLogBuffer {
                 this.byCallId.delete(evicted.callId);
             }
         }
+        return entry;
     }
 
     /** 关联响应到对应的调用记录（O(1) 索引查找） */
@@ -447,11 +463,14 @@ export class EventBridge {
             callIdToModel.set(data.callId, data.model);
             callIdToProvider.set(data.callId, data.provider);
             // 存入专用缓冲
-            this.llmLogBuffer.addCall(data);
+            const entry = this.llmLogBuffer.addCall(data);
             this.broadcast({
                 type: "llm:call",
                 timestamp: data.timestamp,
-                data,
+                data: {
+                    ...data,
+                    messageSummaries: entry.messageSummaries,
+                },
             }, /* skipLLMBuffer */ true);
         };
 

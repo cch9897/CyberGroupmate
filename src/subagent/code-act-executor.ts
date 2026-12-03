@@ -554,8 +554,16 @@ export class CodeActExecutor {
 
     /** 层 2: 消息前送缓冲区 — NC hook 在 session 执行期间推入新消息 */
     private pendingMessages: PostTaskReactionMessage[] = [];
+    /** session 执行期间收到的消息撤回系统通知（优先前送，触发中断） */
+    private pendingRecallNotices: string[] = [];
     private pendingMessageVersion = 0;
     private readonly pendingMessageEmitter = new EventEmitter();
+
+    /** 当前执行中的任务及已进入本轮上下文的消息 ID，用于判定运行期撤回是否影响当前任务 */
+    private activeTask: CodeActReplyTask | null = null;
+    private activeSeenMessageIds = new Set<string>();
+    private activeExplicitTargetIds = new Set<string>();
+    private activeRecalledTargetIds = new Set<string>();
 
     /** Memory 引用（层 1 用于刷新目标消息） */
     private memory: MemoryStoreV2 | null = null;
@@ -600,6 +608,7 @@ export class CodeActExecutor {
     private sessionFilePath: string | null = null;
     private personaName: string = "赛博群友";
     private personaDescription: string = "";
+    private personaProvider?: () => { name: string; description: string };
     /** Vision 配置 */
     private visionConfig: VisionConfig | undefined;
     /** Vision tier LLM 配置（独立 vision 模型，Path B 描述用） */
@@ -619,7 +628,7 @@ export class CodeActExecutor {
         sandboxPool: SandboxPool,
         nc: NotificationCenter,
 
-        persona?: { name: string; description: string },
+        persona?: { name: string; description: string } | (() => { name: string; description: string }),
         memory?: MemoryStoreV2,
         visionConfig?: VisionConfig,
         downloadFn?: (fileId: string) => Promise<Buffer>,
@@ -633,7 +642,13 @@ export class CodeActExecutor {
         this.sandboxPool = sandboxPool;
         this.nc = nc;
 
-        if (persona) {
+        if (typeof persona === "function") {
+            this.personaProvider = persona;
+            const initial = persona();
+            this.personaName = initial.name;
+            this.personaDescription = initial.description;
+        } else if (persona) {
+            this.personaProvider = undefined;
             this.personaName = persona.name;
             this.personaDescription = persona.description;
         }
@@ -904,9 +919,12 @@ export class CodeActExecutor {
                 ? `- ${item.key}: ${item.content} (到期: ${formatTsForPrompt(item.dueAt)})`
                 : `- ${item.key}: ${item.content}`
         ).join("\n");
+        const activePersona = this.personaProvider
+            ? this.personaProvider()
+            : { name: this.personaName, description: this.personaDescription };
         const systemVars = {
-            personaName: this.personaName,
-            personaDescription: this.personaDescription,
+            personaName: activePersona.name,
+            personaDescription: activePersona.description,
             apiTypeDefs: loadApiTypeDefs(platform, baseAllowedSkills, allowMarkSensitive),
             // 隐私 prompt 指引选择性注入：fence 仅 enforce!=off 时讲；markSensitive 指引还需 allowLlmMarkSensitive。
             privacyGuidance: currentConfig.privacy?.enforce !== "off",
@@ -928,7 +946,10 @@ export class CodeActExecutor {
 
         try {
         if (isContinuation && task.continuationMessages?.length) {
-            const enriched = await this.enrichReactionMessages(task.continuationMessages);
+            const validContinuationMessages = this.memory?.isMessageRecalled
+                ? task.continuationMessages.filter((m) => !this.memory!.isMessageRecalled(this.chatId, m.messageId))
+                : task.continuationMessages;
+            const enriched = await this.enrichReactionMessages(validContinuationMessages);
             taskPrompt = formatContinuationPromptFromEnrichedMessages(
                 enriched.formattedText,
                 task.continuationReason ?? "post-task",
@@ -965,7 +986,13 @@ export class CodeActExecutor {
             const personContext = activeProfilesContext || (legacyIsPersonContext ? legacyPersonContext : "");
 
             // 3. 消息富化：媒体处理 + 格式化（委托 message-enricher）
-            const recentMessages = ctx.recentMessages ?? [];
+            const rawRecentMessages = ctx.recentMessages ?? [];
+            const recentMessages = this.memory?.isMessageRecalled
+                ? rawRecentMessages.filter((m) => !m?.id || !this.memory!.isMessageRecalled(this.chatId, String(m.id)))
+                : rawRecentMessages;
+            for (const m of recentMessages) {
+                if (m?.id) this.activeSeenMessageIds.add(String(m.id));
+            }
             const enriched = await enrichMessages(
                 [...recentMessages].reverse().map(m => ({
                     ...m,
@@ -1134,6 +1161,14 @@ export class CodeActExecutor {
                 taskId: task.taskId,
                 historyMessages: this.session.length,
             });
+
+            if (this.isTaskAllTargetsRecalled(task)) {
+                log.info("executeWithSandbox: 目标消息已在富化/沙箱准备期间撤回，跳过执行", {
+                    chatId: this.chatId,
+                    taskId: task.taskId,
+                });
+                return this.buildSkippedRecalledCallback(task, Date.now() - startTime);
+            }
 
             this.globalState?.updateDispatchedSubagentTask(task.taskId, {
                 status: "RUNNING",
@@ -1433,13 +1468,162 @@ export class CodeActExecutor {
     private createPendingMessageSignal(): PendingMessageSignal {
         return {
             getVersion: () => this.pendingMessageVersion,
-            getPendingCount: () => this.pendingMessages.length,
+            getPendingCount: () => this.pendingMessages.length + this.pendingRecallNotices.length,
+            getPendingRecallCount: () => this.pendingRecallNotices.length,
             onChange: (listener) => {
                 this.pendingMessageEmitter.on("pending-message", listener);
                 return () => this.pendingMessageEmitter.off("pending-message", listener);
             },
             waitForChange: (sinceVersion, timeoutMs) => this.waitForPendingMessageChange(sinceVersion, timeoutMs),
         };
+    }
+
+    private collectTaskExplicitTargetIds(task: CodeActReplyTask): string[] {
+        const ids = new Set<string>();
+        for (const id of task.targetMessageIds ?? []) {
+            const clean = String(id ?? "").trim();
+            if (clean) ids.add(clean);
+        }
+        for (const decision of task.decisions) {
+            for (const id of decision.targetMessageIds ?? []) {
+                const clean = String(id ?? "").trim();
+                if (clean) ids.add(clean);
+            }
+        }
+        for (const msg of task.continuationMessages ?? []) {
+            const clean = String(msg?.messageId ?? "").trim();
+            if (clean) ids.add(clean);
+        }
+        return [...ids];
+    }
+
+    private isTaskAllTargetsRecalled(task: CodeActReplyTask): boolean {
+        const explicitIds = this.collectTaskExplicitTargetIds(task);
+        if (explicitIds.length === 0) return false;
+        if (this.memory?.isMessageRecalled) {
+            return explicitIds.every((id) =>
+                this.activeRecalledTargetIds.has(id) || this.memory!.isMessageRecalled(this.chatId, id),
+            );
+        }
+        return explicitIds.every((id) => this.activeRecalledTargetIds.has(id));
+    }
+
+    private buildSkippedRecalledCallback(task: CodeActReplyTask, durationMs = 0): SubagentCallback {
+        const thinkingSummary = formatThinkingPlaceholder("目标消息已被发送者撤回，已取消回复");
+        const callback: SubagentCallback = {
+            taskId: task.taskId,
+            chatId: this.chatId,
+            chatTitle: task.contextSnapshot.chatTitle ?? task.contextSnapshot.groupModel?.chatTitle,
+            isDirectMessage: task.contextSnapshot.isDirectMessage,
+            executionType: "CODEACT",
+            status: "SKIPPED",
+            summary: `Target message(s) recalled; skipped reply\n\n${thinkingSummary}`,
+            durationMs,
+            createdAt: new Date().toISOString(),
+            contentDirection: (task.contextSnapshot.contentDirection
+                ?? task.decisions.map((d) => d.contentDirection ?? "").filter(Boolean).join("; ")) || undefined,
+        };
+        this.globalState?.updateDispatchedSubagentTask(task.taskId, {
+            status: "SKIPPED",
+            summary: callback.summary,
+            durationMs,
+            completedAt: callback.createdAt,
+        });
+        return callback;
+    }
+
+    /**
+     * 处理消息撤回：
+     * 1. 清理尚未前送的 pendingMessages；
+     * 2. 修剪 taskQueue 中排队任务的目标消息，若某排队任务的所有目标消息均被撤回则直接 SKIPPED 出队；
+     * 3. 若当前正在执行的 session 已读取到被撤回消息，推入高优撤回通知并触发 PendingMessageSignal 中断推理/发送。
+     */
+    onMessagesRecalled(messageIds: ReadonlySet<string>): void {
+        if (messageIds.size === 0) return;
+
+        if (this.pendingMessages.length > 0) {
+            this.pendingMessages = this.pendingMessages.filter((m) => !messageIds.has(m.messageId));
+        }
+
+        if (this.taskQueue.length > 0) {
+            const remainingQueue: CodeActReplyTask[] = [];
+            for (const queuedTask of this.taskQueue) {
+                const hadExplicitTargets = this.collectTaskExplicitTargetIds(queuedTask).length > 0;
+                if (queuedTask.targetMessageIds) {
+                    queuedTask.targetMessageIds = queuedTask.targetMessageIds.filter((id) => !messageIds.has(String(id)));
+                }
+                for (const d of queuedTask.decisions) {
+                    if (d.targetMessageIds) {
+                        d.targetMessageIds = d.targetMessageIds.filter((id) => !messageIds.has(String(id)));
+                    }
+                }
+                if (queuedTask.continuationMessages) {
+                    queuedTask.continuationMessages = queuedTask.continuationMessages.filter(
+                        (m) => !messageIds.has(m.messageId),
+                    );
+                }
+                if (queuedTask.contextSnapshot.recentMessages) {
+                    queuedTask.contextSnapshot.recentMessages = queuedTask.contextSnapshot.recentMessages.filter(
+                        (m) => !messageIds.has(String(m.id)),
+                    );
+                }
+
+                const remainingExplicitTargets = this.collectTaskExplicitTargetIds(queuedTask);
+                if (hadExplicitTargets && remainingExplicitTargets.length === 0) {
+                    log.info("onMessagesRecalled: 排队任务的目标消息已全部撤回，直接跳过", {
+                        chatId: this.chatId,
+                        taskId: queuedTask.taskId,
+                    });
+                    const skippedCb = this.buildSkippedRecalledCallback(queuedTask, 0);
+                    this.callbackHandler?.(skippedCb);
+                    continue;
+                }
+                remainingQueue.push(queuedTask);
+            }
+            this.taskQueue = remainingQueue;
+        }
+
+        if (this.processing && this.activeTask) {
+            const matchedIds: string[] = [];
+            for (const id of messageIds) {
+                if (this.activeExplicitTargetIds.has(id)) {
+                    this.activeRecalledTargetIds.add(id);
+                }
+                if (this.activeSeenMessageIds.has(id) || this.activeExplicitTargetIds.has(id)) {
+                    matchedIds.push(id);
+                }
+            }
+
+            if (matchedIds.length > 0) {
+                const allTargetsRecalled = this.activeExplicitTargetIds.size > 0
+                    && [...this.activeExplicitTargetIds].every((id) =>
+                        this.activeRecalledTargetIds.has(id)
+                        || (this.memory?.isMessageRecalled?.(this.chatId, id) ?? false),
+                    );
+                const formattedIds = matchedIds.map((id) => `#${id}`).join(", ");
+                const notice = allTargetsRecalled
+                    ? [
+                        "[⚠️ 消息撤回通知]",
+                        `本次任务的目标消息（${formattedIds}）已被发送者撤回。`,
+                        "请立即取消针对该撤回消息的回复计划，不要回复、引用或调侃已撤回的内容；若无其他未完成的独立事项，请直接输出 [SESSION_DIGEST]目标消息已撤回，跳过回复[/SESSION_DIGEST] 与 <end_task> 结束任务。",
+                    ].join("\n")
+                    : [
+                        "[⚠️ 消息撤回通知]",
+                        `当前会话中的消息（${formattedIds}）已被发送者撤回。`,
+                        "请忽略已撤回的消息，不要对其进行回复、引用或调侃。",
+                    ].join("\n");
+
+                this.pendingRecallNotices.push(notice);
+                this.pendingMessageVersion++;
+                this.pendingMessageEmitter.emit("pending-message", this.pendingMessageVersion);
+                log.info("onMessagesRecalled: 已向执行中 session 注入撤回中断通知", {
+                    chatId: this.chatId,
+                    taskId: this.activeTask.taskId,
+                    matchedIds,
+                    allTargetsRecalled,
+                });
+            }
+        }
     }
 
     private waitForPendingMessageChange(sinceVersion: number, timeoutMs: number): Promise<boolean> {
@@ -1532,24 +1716,43 @@ export class CodeActExecutor {
      * 仅当有人直接叫住 agent 时才清空 buffer 并立即反馈给模型。
      */
     async drainPendingMessagesForObservation(): Promise<{ content: string; imageParts?: ImagePart[] } | null> {
+        if (this.memory?.isMessageRecalled && this.pendingMessages.length > 0) {
+            this.pendingMessages = this.pendingMessages.filter(
+                (m) => !this.memory!.isMessageRecalled(this.chatId, m.messageId),
+            );
+        }
+        const recallNotices = this.pendingRecallNotices.splice(0);
         const trigger = findLatestDirectAttentionMessage(this.pendingMessages);
-        if (!trigger) return null;
+        if (!trigger && recallNotices.length === 0) return null;
+
+        if (!trigger) {
+            return { content: recallNotices.join("\n\n") };
+        }
 
         const drained = this.pendingMessages.splice(0);
+        for (const m of drained) {
+            this.activeSeenMessageIds.add(m.messageId);
+        }
         const directReason = trigger.directReason ?? "direct-address";
         log.info("drainPendingMessagesForObservation", {
             chatId: this.chatId,
             count: drained.length,
             directReason,
+            recallNoticeCount: recallNotices.length,
         });
         this.notifyPendingMessagesDrained(drained, "observation");
         const enriched = await this.enrichReactionMessages(drained);
-        const content = [
+        const parts: string[] = [];
+        if (recallNotices.length > 0) {
+            parts.push(recallNotices.join("\n\n"));
+        }
+        parts.push(
             "[📩 新消息到达]",
             enriched.formattedText,
             "",
             `[mid-turn direct attention: ${directReason}] 这些消息发生在你处理当前任务期间，其中有人直接叫住你、回复你或提及你。请结合当前会话、刚才的执行结果和上面所有尚未处理的新消息判断是否需要调整下一步行动或直接回复；需要时在下一轮自然处理，不需要则继续当前任务。`,
-        ].join("\n");
+        );
+        const content = parts.join("\n");
         return { content, imageParts: enriched.imageParts.length ? enriched.imageParts : undefined };
     }
 
@@ -1559,19 +1762,34 @@ export class CodeActExecutor {
      * @returns 格式化的消息文本和图片，无新消息时返回 null
      */
     async drainPendingMessages(): Promise<{ content: string; imageParts?: ImagePart[] } | null> {
-        if (this.pendingMessages.length === 0) return null;
+        if (this.memory?.isMessageRecalled && this.pendingMessages.length > 0) {
+            this.pendingMessages = this.pendingMessages.filter(
+                (m) => !this.memory!.isMessageRecalled(this.chatId, m.messageId),
+            );
+        }
+        const recallNotices = this.pendingRecallNotices.splice(0);
+        if (this.pendingMessages.length === 0 && recallNotices.length === 0) return null;
+        if (this.pendingMessages.length === 0) {
+            return { content: recallNotices.join("\n\n") };
+        }
+
         const drained = this.pendingMessages.splice(0);
+        for (const m of drained) {
+            this.activeSeenMessageIds.add(m.messageId);
+        }
         const trigger = findLatestDirectAttentionMessage(drained);
         log.info("drainPendingMessages", {
             chatId: this.chatId,
             count: drained.length,
             hasDirectAttention: !!trigger,
+            recallNoticeCount: recallNotices.length,
         });
         this.notifyPendingMessagesDrained(drained, "turn");
         const enriched = await this.enrichReactionMessages(drained);
+        const recallPrefix = recallNotices.length > 0 ? `${recallNotices.join("\n\n")}\n\n` : "";
         if (trigger) {
             const directReason = trigger.directReason ?? "direct-address";
-            const content = [
+            const content = recallPrefix + [
                 "[📩 新消息到达]",
                 enriched.formattedText,
                 "",
@@ -1579,7 +1797,7 @@ export class CodeActExecutor {
             ].join("\n");
             return { content, imageParts: enriched.imageParts.length ? enriched.imageParts : undefined };
         }
-        const content = `[📩 新消息到达]\n${enriched.formattedText}`;
+        const content = `${recallPrefix}[📩 新消息到达]\n${enriched.formattedText}`;
         return { content, imageParts: enriched.imageParts.length ? enriched.imageParts : undefined };
     }
 
@@ -1607,7 +1825,12 @@ export class CodeActExecutor {
         if (!this.memory) return;
         try {
             const freshMessages = this.memory.getRecentMessages(this.chatId, 20, { includeBlocked: false });
-            if (freshMessages.length === 0) return;
+            if (freshMessages.length === 0) {
+                if (task.contextSnapshot.recentMessages) {
+                    task.contextSnapshot.recentMessages = [];
+                }
+                return;
+            }
 
             const msgIdToName = new Map<string, string>();
             for (const m of freshMessages) {
@@ -1676,6 +1899,7 @@ export class CodeActExecutor {
         this.session = [];
         this.executionRecords = [];
         this.pendingMessages = [];
+        this.pendingRecallNotices = [];
         this.lastCompactedAt = null;
         this.contextEngine.ledger.reset();
         this.saveSession();
@@ -1685,6 +1909,7 @@ export class CodeActExecutor {
         this.cancelRequested = true;
         this.taskQueue = [];
         this.pendingMessages = [];
+        this.pendingRecallNotices = [];
 
         if (this.sandboxPool) {
             await this.sandboxPool.destroy(this.chatId);
@@ -1709,6 +1934,25 @@ export class CodeActExecutor {
                 }
 
                 const task = this.taskQueue.shift()!;
+                if (this.isTaskAllTargetsRecalled(task)) {
+                    log.info("processNext: 任务目标消息均已撤回，跳过执行", {
+                        chatId: this.chatId,
+                        taskId: task.taskId,
+                    });
+                    const skippedCb = this.buildSkippedRecalledCallback(task, 0);
+                    this.callbackHandler?.(skippedCb);
+                    continue;
+                }
+
+                this.activeTask = task;
+                this.activeExplicitTargetIds = new Set(this.collectTaskExplicitTargetIds(task));
+                this.activeRecalledTargetIds.clear();
+                this.activeSeenMessageIds = new Set([
+                    ...this.activeExplicitTargetIds,
+                    ...(task.contextSnapshot.recentMessages ?? []).map((m) => String(m.id ?? "").trim()).filter(Boolean),
+                ]);
+                this.pendingRecallNotices = [];
+
                 const updatedTask = this.globalState?.updateDispatchedSubagentTask(task.taskId, {
                     status: "RUNNING",
                 });
@@ -1721,16 +1965,27 @@ export class CodeActExecutor {
                     isContinuation: !!task.continuationPrompt,
                 });
 
-                // 层 1: 执行前刷新目标消息。轻量续接任务只追加一条 continuation prompt。
-                if (!task.skipRefreshTaskMessages && !task.continuationPrompt) {
-                    await this.refreshTaskMessages(task);
-                }
+                try {
+                    // 层 1: 执行前刷新目标消息。轻量续接任务只追加一条 continuation prompt。
+                    if (!task.skipRefreshTaskMessages && !task.continuationPrompt) {
+                        await this.refreshTaskMessages(task);
+                        for (const m of task.contextSnapshot.recentMessages ?? []) {
+                            if (m?.id) this.activeSeenMessageIds.add(String(m.id));
+                        }
+                    }
 
-                const callback = await this.execute(task);
+                    const callback = await this.execute(task);
 
-                // 通知 callback handler (Q5)
-                if (this.callbackHandler) {
-                    this.callbackHandler(callback);
+                    // 通知 callback handler (Q5)
+                    if (this.callbackHandler) {
+                        this.callbackHandler(callback);
+                    }
+                } finally {
+                    this.activeTask = null;
+                    this.activeSeenMessageIds.clear();
+                    this.activeExplicitTargetIds.clear();
+                    this.activeRecalledTargetIds.clear();
+                    this.pendingRecallNotices = [];
                 }
 
                 if (this.cancelRequested) {

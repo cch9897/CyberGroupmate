@@ -7,7 +7,7 @@
  * Override 文件保存在 workspace/system-prompts-overrides/ 下，目录结构与 system-prompts/ 一致。
  */
 
-import { readFileSync, existsSync, writeFileSync, unlinkSync, readdirSync, statSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, unlinkSync, readdirSync, statSync, mkdirSync, watch, type FSWatcher } from "node:fs";
 import { join, dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger } from "./logger.js";
@@ -172,4 +172,94 @@ export function reloadAllPrompts(): void {
         }
     }
     log.info("reloadAllPrompts: 所有 prompt 缓存已清除", { callbackCount: _cacheClearCallbacks.length });
+}
+
+// ─── 文件热重载监控 ───
+
+const _activeWatchers: FSWatcher[] = [];
+let _watcherDebounceTimer: NodeJS.Timeout | null = null;
+let _watcherStarted = false;
+
+function schedulePromptReload(sourceDir: string, filename?: string | Buffer | null): void {
+    if (_watcherDebounceTimer) clearTimeout(_watcherDebounceTimer);
+    _watcherDebounceTimer = setTimeout(() => {
+        _watcherDebounceTimer = null;
+        log.info("检测到 prompt 文件变动，自动刷新缓存", {
+            dir: sourceDir,
+            file: filename ? String(filename) : undefined,
+        });
+        reloadAllPrompts();
+    }, 250);
+    if (_watcherDebounceTimer.unref) _watcherDebounceTimer.unref();
+}
+
+function watchPromptDir(dir: string): void {
+    if (!existsSync(dir)) return;
+    try {
+        const w = watch(dir, { recursive: true }, (_eventType, filename) => {
+            schedulePromptReload(dir, filename);
+        });
+        w.on("error", (err) => {
+            log.warn("prompt 目录监听异常", { dir, error: String(err) });
+        });
+        w.unref?.();
+        _activeWatchers.push(w);
+    } catch {
+        // 降级：若平台不支持 recursive，监听根目录与直接子目录
+        const dirsToWatch = [dir];
+        try {
+            for (const entry of readdirSync(dir)) {
+                const sub = join(dir, entry);
+                try {
+                    if (statSync(sub).isDirectory()) dirsToWatch.push(sub);
+                } catch { /* ignore */ }
+            }
+        } catch { /* ignore */ }
+
+        for (const target of dirsToWatch) {
+            try {
+                const w = watch(target, (_eventType, filename) => {
+                    schedulePromptReload(target, filename);
+                });
+                w.on("error", (err) => {
+                    log.warn("prompt 目录监听异常", { dir: target, error: String(err) });
+                });
+                w.unref?.();
+                _activeWatchers.push(w);
+            } catch (err) {
+                log.warn("无法启动 prompt 目录监听", { dir: target, error: String(err) });
+            }
+        }
+    }
+}
+
+/**
+ * 启动 system-prompts 与 override 目录的文件监听，修改后自动清除缓存生效。
+ */
+export function startPromptWatcher(): void {
+    if (_watcherStarted) return;
+    _watcherStarted = true;
+    watchPromptDir(getBaseDir());
+    watchPromptDir(getOverrideDir());
+    log.info("prompt 热重载监听已启动", {
+        watcherCount: _activeWatchers.length,
+        baseDir: getBaseDir(),
+    });
+}
+
+/**
+ * 停止 prompt 文件监听（优雅关闭用）。
+ */
+export function stopPromptWatcher(): void {
+    if (_watcherDebounceTimer) {
+        clearTimeout(_watcherDebounceTimer);
+        _watcherDebounceTimer = null;
+    }
+    while (_activeWatchers.length > 0) {
+        const w = _activeWatchers.pop();
+        try {
+            w?.close();
+        } catch { /* ignore */ }
+    }
+    _watcherStarted = false;
 }

@@ -453,6 +453,37 @@ function getSendIntent(platform: string, method: string, args: unknown[]): (Inte
                 const text = getDiscordMessageContent(args[1]);
                 return { method, chatId, text: text || "[message]", textLength: text.length };
             }
+            case "discord.sendText": {
+                const text = String(args[1] ?? "");
+                return { method, chatId, text, textLength: text.length };
+            }
+            case "discord.sendMedia": {
+                const text = getCaptionLength(args[1]) > 0 ? String((args[1] as { caption: string }).caption) : "[media]";
+                return { method, chatId, text, textLength: getCaptionLength(args[1]) };
+            }
+            default:
+                return null;
+        }
+    }
+
+    if (platform === "feishu") {
+        switch (method) {
+            case "feishu.sendText": {
+                const text = String(args[1] ?? "");
+                return { method, chatId, text, textLength: text.length };
+            }
+            case "feishu.sendMessage":
+                return { method, chatId, text: `[${String(args[1] ?? "message")}]`, textLength: 0 };
+            case "feishu.sendMedia": {
+                const text = getCaptionLength(args[1]) > 0 ? String((args[1] as { caption: string }).caption) : "[media]";
+                return { method, chatId, text, textLength: getCaptionLength(args[1]) };
+            }
+            case "feishu.sendSticker":
+                return { method, chatId, text: `[sticker:${String(args[1] ?? "")}]`, textLength: 0 };
+            case "feishu.sendTemplateCard":
+                return { method, chatId, text: `[template-card:${String(args[1] ?? "")}]`, textLength: 0 };
+            case "feishu.sendCard":
+                return { method, chatId, text: "[card]", textLength: 0 };
             default:
                 return null;
         }
@@ -513,6 +544,267 @@ function getSendIntent(platform: string, method: string, args: unknown[]): (Inte
     return null;
 }
 
+function normalizeOutboundMessageId(value: unknown, stripPrefix?: string): string | undefined {
+    if (value == null) return undefined;
+    if (typeof value === "string" || typeof value === "number" || typeof value === "bigint") {
+        let s = String(value).trim();
+        if (!s) return undefined;
+        if (stripPrefix && s.startsWith(stripPrefix)) {
+            s = s.slice(stripPrefix.length).trim();
+        }
+        return s || undefined;
+    }
+    if (typeof value === "object") {
+        const rec = value as Record<string, unknown>;
+        if (rec.id != null) return normalizeOutboundMessageId(rec.id, stripPrefix);
+        if (rec.messageId != null) return normalizeOutboundMessageId(rec.messageId, stripPrefix);
+        if (rec.message_id != null) return normalizeOutboundMessageId(rec.message_id, stripPrefix);
+    }
+    return undefined;
+}
+
+function extractOneBotReplyIdsFromPayload(message: unknown): string[] {
+    const ids: string[] = [];
+    if (typeof message === "string") {
+        const re = /\[CQ:reply,[^\]]*?\bid=([^,\]]+)/g;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(message)) !== null) {
+            const id = match[1]?.trim();
+            if (id) ids.push(id);
+        }
+        return ids;
+    }
+    if (Array.isArray(message)) {
+        for (const seg of message) {
+            if (!seg || typeof seg !== "object") continue;
+            const rec = seg as Record<string, unknown>;
+            if (rec.type !== "reply") continue;
+            const data = rec.data && typeof rec.data === "object" ? rec.data as Record<string, unknown> : undefined;
+            const id = normalizeOutboundMessageId(data?.id ?? data?.message_id);
+            if (id) ids.push(id);
+        }
+    }
+    return ids;
+}
+
+function extractOutboundReplyTargets(
+    boundChatId: string,
+    adapter: PlatformAdapter,
+    method: string,
+    args: unknown[],
+    defaultWriteChatId: string | null | undefined,
+): Array<{ chatId: string; messageId: string }> {
+    const targets: Array<{ chatId: string; messageId: string }> = [];
+    const pushDefault = (rawId: unknown, stripPrefix?: string) => {
+        if (!defaultWriteChatId) return;
+        const messageId = normalizeOutboundMessageId(rawId, stripPrefix);
+        if (messageId) targets.push({ chatId: defaultWriteChatId, messageId });
+    };
+
+    if (adapter.platform === "telegram") {
+        switch (method) {
+            case "telegram.sendText":
+            case "telegram.sendMedia":
+            case "telegram.sendFile":
+            case "telegram.sendSticker":
+            case "telegram.sendMediaGroup": {
+                const opts = args[2] && typeof args[2] === "object" ? args[2] as Record<string, unknown> : undefined;
+                pushDefault(opts?.replyTo ?? opts?.reply_to_message_id);
+                pushDefault(opts?.commentTo);
+                break;
+            }
+            case "telegram.sendPoll":
+            case "telegram.sendInlineBotResult": {
+                const opts = args[3] && typeof args[3] === "object" ? args[3] as Record<string, unknown> : undefined;
+                pushDefault(opts?.replyTo ?? opts?.reply_to_message_id);
+                pushDefault(opts?.commentTo);
+                break;
+            }
+            case "telegram.sendReaction": {
+                if (args[2] !== null) {
+                    pushDefault(args[1]);
+                }
+                break;
+            }
+            case "telegram.forwardMessage": {
+                const sourceChatId = resolveWriteChatId(boundChatId, adapter, args[1]);
+                if (sourceChatId) {
+                    const rawIds = Array.isArray(args[2]) ? args[2] : [args[2]];
+                    for (const rawId of rawIds) {
+                        const messageId = normalizeOutboundMessageId(rawId);
+                        if (messageId) targets.push({ chatId: sourceChatId, messageId });
+                    }
+                }
+                break;
+            }
+            default: {
+                const mtcuteMethod = method === "telegram.mtcute"
+                    ? String(args[0] ?? "")
+                    : method.startsWith("telegram.")
+                        ? method.slice("telegram.".length)
+                        : "";
+                const mtcuteArgs = method === "telegram.mtcute" ? args.slice(1) : args;
+                if ([
+                    "replyText", "replyMedia", "replyMediaGroup",
+                    "commentText", "commentMedia", "commentMediaGroup",
+                ].includes(mtcuteMethod)) {
+                    const msgArg = mtcuteArgs[0];
+                    const msgChat = msgArg && typeof msgArg === "object" && (msgArg as Record<string, unknown>).chat && typeof (msgArg as Record<string, unknown>).chat === "object"
+                        ? resolveWriteChatId(boundChatId, adapter, ((msgArg as Record<string, unknown>).chat as Record<string, unknown>).id)
+                        : defaultWriteChatId;
+                    const messageId = normalizeOutboundMessageId(msgArg);
+                    if (msgChat && messageId) targets.push({ chatId: msgChat, messageId });
+                } else if ([
+                    "quoteWithText", "quoteWithMedia", "quoteWithMediaGroup", "sendCopy",
+                ].includes(mtcuteMethod)) {
+                    const first = mtcuteArgs[0] && typeof mtcuteArgs[0] === "object"
+                        ? mtcuteArgs[0] as Record<string, unknown>
+                        : undefined;
+                    const msgObj = first?.message;
+                    const msgChat = msgObj && typeof msgObj === "object" && (msgObj as Record<string, unknown>).chat && typeof (msgObj as Record<string, unknown>).chat === "object"
+                        ? resolveWriteChatId(boundChatId, adapter, ((msgObj as Record<string, unknown>).chat as Record<string, unknown>).id)
+                        : defaultWriteChatId;
+                    const messageId = normalizeOutboundMessageId(msgObj);
+                    if (msgChat && messageId) targets.push({ chatId: msgChat, messageId });
+                }
+                break;
+            }
+        }
+        return targets;
+    }
+
+    if (adapter.platform === "onebot") {
+        switch (method) {
+            case "onebot.sendMessage":
+            case "qq.sendMessage":
+            case "onebot.sendText":
+            case "qq.sendText": {
+                for (const id of extractOneBotReplyIdsFromPayload(args[1])) {
+                    pushDefault(id);
+                }
+                const opts = args[2] && typeof args[2] === "object" ? args[2] as Record<string, unknown> : undefined;
+                pushDefault(opts?.replyTo);
+                break;
+            }
+            case "onebot.sendAt":
+            case "qq.sendAt": {
+                for (const id of extractOneBotReplyIdsFromPayload(args[2])) {
+                    pushDefault(id);
+                }
+                const opts = args[3] && typeof args[3] === "object" ? args[3] as Record<string, unknown> : undefined;
+                pushDefault(opts?.replyTo);
+                break;
+            }
+            case "onebot.sendMedia":
+            case "qq.sendMedia":
+            case "onebot.sendFile":
+            case "qq.sendFile":
+            case "onebot.sendSticker":
+            case "qq.sendSticker":
+            case "onebot.sendFace":
+            case "qq.sendFace": {
+                const opts = args[2] && typeof args[2] === "object" ? args[2] as Record<string, unknown> : undefined;
+                pushDefault(opts?.replyTo);
+                break;
+            }
+            case "onebot.sendReaction":
+            case "qq.sendReaction": {
+                pushDefault(args[1]);
+                break;
+            }
+            default: {
+                const native = getOneBotNativeParams(method, args);
+                if (native && native.params && typeof native.params === "object") {
+                    const params = native.params as Record<string, unknown>;
+                    const baseAction = native.action.replace(/_async$/, "");
+                    if (["send_group_msg", "send_private_msg", "send_msg"].includes(baseAction)) {
+                        for (const id of extractOneBotReplyIdsFromPayload(params.message)) {
+                            pushDefault(id);
+                        }
+                        pushDefault(params.reply_to ?? params.replyTo);
+                    } else if (baseAction === "set_msg_emoji_like" && params.set !== false) {
+                        pushDefault(params.message_id);
+                    }
+                }
+                break;
+            }
+        }
+        return targets;
+    }
+
+    if (adapter.platform === "feishu") {
+        switch (method) {
+            case "feishu.sendText":
+            case "feishu.sendMedia":
+            case "feishu.sendSticker":
+            case "feishu.sendCard": {
+                const opts = args[2] && typeof args[2] === "object" ? args[2] as Record<string, unknown> : undefined;
+                pushDefault(opts?.replyToMessageId ?? opts?.replyTo, "feishu:");
+                break;
+            }
+            case "feishu.sendMessage":
+            case "feishu.sendTemplateCard": {
+                const opts = args[3] && typeof args[3] === "object" ? args[3] as Record<string, unknown> : undefined;
+                pushDefault(opts?.replyToMessageId ?? opts?.replyTo, "feishu:");
+                break;
+            }
+            case "feishu.sendReaction": {
+                pushDefault(args[1], "feishu:");
+                break;
+            }
+            case "feishu.callApi": {
+                const action = String(args[1] ?? "");
+                const payload = args[2] && typeof args[2] === "object" ? args[2] as Record<string, unknown> : undefined;
+                const pathObj = payload?.path && typeof payload.path === "object" ? payload.path as Record<string, unknown> : undefined;
+                const dataObj = payload?.data && typeof payload.data === "object" ? payload.data as Record<string, unknown> : undefined;
+                if (action === "message.reply" || action === "messageReaction.create" || action === "message.forward") {
+                    pushDefault(pathObj?.message_id, "feishu:");
+                } else if (action === "message.mergeForward" && Array.isArray(dataObj?.message_id_list)) {
+                    for (const rawId of dataObj.message_id_list) {
+                        pushDefault(rawId, "feishu:");
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        return targets;
+    }
+
+    if (adapter.platform === "discord") {
+        switch (method) {
+            case "discord.send":
+            case "discord.createMessage": {
+                const opts = args[1] && typeof args[1] === "object" ? args[1] as Record<string, unknown> : undefined;
+                const replyObj = opts?.reply && typeof opts.reply === "object" ? opts.reply as Record<string, unknown> : undefined;
+                const msgRefObj = opts?.message_reference && typeof opts.message_reference === "object"
+                    ? opts.message_reference as Record<string, unknown>
+                    : undefined;
+                pushDefault(replyObj?.messageReference ?? msgRefObj?.message_id ?? opts?.replyTo);
+                break;
+            }
+            case "discord.sendText":
+            case "discord.sendMedia": {
+                const opts = args[2] && typeof args[2] === "object" ? args[2] as Record<string, unknown> : undefined;
+                const replyObj = opts?.reply && typeof opts.reply === "object" ? opts.reply as Record<string, unknown> : undefined;
+                pushDefault(opts?.replyTo ?? replyObj?.messageReference);
+                break;
+            }
+            case "discord.sendReaction":
+            case "discord.addReaction": {
+                pushDefault(args[1]);
+                break;
+            }
+            default:
+                break;
+        }
+        return targets;
+    }
+
+    return targets;
+}
+
 export function createSandboxHostCallHandler(chatId: string, deps: CreateSandboxHostCallHandlerDeps) {
     const {
         appConfig,
@@ -554,6 +846,38 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         return [...untriggered, ...latestTriggered];
     };
 
+    const isMessageRecalled = (targetChatId: string, msgId: string): boolean =>
+        memory?.isMessageRecalled?.(targetChatId, msgId) ?? false;
+
+    const assertOutboundTargetsNotRecalled = (
+        adapter: PlatformAdapter,
+        method: string,
+        args: unknown[],
+        defaultWriteChatId: string | null | undefined,
+    ): void => {
+        const targets = extractOutboundReplyTargets(chatId, adapter, method, args, defaultWriteChatId);
+        for (const target of targets) {
+            if (isMessageRecalled(target.chatId, target.messageId)) {
+                throw new Error(
+                    `目标消息 #${target.messageId} 已被发送者撤回，已取消回复/表态。请勿再回复、引用或调侃已撤回的消息。`,
+                );
+            }
+        }
+    };
+
+    const assertNotInterruptedByPendingRecall = (
+        adapter: PlatformAdapter,
+        method: string,
+        args: unknown[],
+    ): void => {
+        const signal = getPendingMessageSignal(chatId);
+        if ((signal?.getPendingRecallCount?.() ?? 0) <= 0) return;
+        const intent = getSendIntent(adapter.platform, method, args);
+        if (intent) {
+            throw new SendInterruptedError(intent);
+        }
+    };
+
     const applyInterruptibleHumanizedDelay = async (
         adapter: PlatformAdapter,
         method: string,
@@ -561,6 +885,11 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
     ): Promise<void> => {
         const intent = getSendIntent(adapter.platform, method, args);
         if (!intent) return;
+
+        const signal = getPendingMessageSignal(chatId);
+        if ((signal?.getPendingRecallCount?.() ?? 0) > 0) {
+            throw new SendInterruptedError(intent);
+        }
 
         const cfg = adapter.platform === "telegram"
             ? appConfig.telegram?.humanizedDelay
@@ -576,7 +905,6 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         const lastSend = humanizedLastSendTimes.get(targetChatId) ?? 0;
         const waitMs = Math.max(0, targetDelay - (Date.now() - lastSend));
 
-        const signal = getPendingMessageSignal(chatId);
         if (signal?.getPendingCount()) {
             throw new SendInterruptedError(intent);
         }
@@ -622,6 +950,12 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                             "use memory or dispatch for cross-chat access."
                         );
                     }
+                    if (method === "feishu.getMessage") {
+                        const rawMsgId = normalizeOutboundMessageId(args[1], "feishu:");
+                        if (rawMsgId && isMessageRecalled(target, rawMsgId)) {
+                            throw new Error(`消息 #${rawMsgId} 已被发送者撤回`);
+                        }
+                    }
                 }
             }
             if (adapter.platform === "onebot") {
@@ -642,6 +976,22 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                         );
                     }
                 }
+                if (chatId !== "__background__" && isValidCompositeChatId(chatId)) {
+                    if (method === "onebot.getMessage" || method === "qq.getMessage") {
+                        const rawMsgId = normalizeOutboundMessageId(args[0]);
+                        if (rawMsgId && isMessageRecalled(chatId, rawMsgId)) {
+                            throw new Error(`消息 #${rawMsgId} 已被发送者撤回`);
+                        }
+                    } else {
+                        const native = getOneBotNativeParams(method, args);
+                        if (native?.action === "get_msg" && native.params && typeof native.params === "object") {
+                            const rawMsgId = normalizeOutboundMessageId((native.params as Record<string, unknown>).message_id);
+                            if (rawMsgId && isMessageRecalled(chatId, rawMsgId)) {
+                                throw new Error(`消息 #${rawMsgId} 已被发送者撤回`);
+                            }
+                        }
+                    }
+                }
             }
             // 提取一次写意图，R2 隔离与全局严格开关共用。
             const writeIntent = getAdapterWriteIntent(method, args, adapter);
@@ -655,16 +1005,17 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             // restrictAdapterWritesToBoundChat 判定，且不依赖该开关（现网为 false）。
             // 读方法直接放行；self target 放行；显式目标无法解析时退回绑定 chat；
             // __background__ 且无法解析出实际目标时拒绝写调用。
+            let resolvedWriteChatId: string | null | undefined;
             if (writeIntent.write) {
-                const writeChatId = resolveWriteChatId(chatId, adapter, writeTarget);
-                if (writeChatId === undefined) {
+                resolvedWriteChatId = resolveWriteChatId(chatId, adapter, writeTarget);
+                if (resolvedWriteChatId === undefined) {
                     throw new Error(
                         `[chat_filter] ${method} 被拦截：无法确定写入目标 chat，拒绝 __background__ 写操作。`
                     );
                 }
-                if (writeChatId !== null && isChatBlockedByFilter(loadConfig().chatFilter, writeChatId)) {
+                if (resolvedWriteChatId !== null && isChatBlockedByFilter(loadConfig().chatFilter, resolvedWriteChatId)) {
                     throw new Error(
-                        `[chat_filter] ${method} 被拦截：目标 chat=${writeChatId} 被 chat_filter 禁止。`
+                        `[chat_filter] ${method} 被拦截：目标 chat=${resolvedWriteChatId} 被 chat_filter 禁止。`
                     );
                 }
             }
@@ -684,13 +1035,60 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                     );
                 }
             }
+
+            const defaultReplyChatId = resolvedWriteChatId
+                ?? externalTarget
+                ?? (chatId !== "__background__" && isValidCompositeChatId(chatId) ? chatId : undefined);
+            if (writeIntent.write) {
+                assertOutboundTargetsNotRecalled(adapter, method, args, defaultReplyChatId);
+                assertNotInterruptedByPendingRecall(adapter, method, args);
+            }
+
             const polishResult = await polishOutboundAdapterArgs(adapter.platform, method, args, {
                 chatId: externalTarget ?? chatId,
                 memory,
             });
             const effectiveArgs = polishResult.args;
             await applyInterruptibleHumanizedDelay(adapter, method, effectiveArgs);
-            const adapterResult = await adapter.handleCall(method, effectiveArgs);
+            if (writeIntent.write) {
+                assertOutboundTargetsNotRecalled(adapter, method, effectiveArgs, defaultReplyChatId);
+            }
+            let adapterResult = await adapter.handleCall(method, effectiveArgs);
+            if (method === "telegram.getMessages" && Array.isArray(adapterResult)) {
+                const readChatId = resolveWriteChatId(chatId, adapter, effectiveArgs[0]);
+                if (readChatId) {
+                    adapterResult = adapterResult.map((item) => {
+                        if (!item || typeof item !== "object") return item;
+                        const msgId = normalizeOutboundMessageId((item as Record<string, unknown>).id);
+                        return msgId && isMessageRecalled(readChatId, msgId) ? null : item;
+                    });
+                }
+            } else if ((method === "onebot.getHistory" || method === "qq.getHistory") && Array.isArray(adapterResult)) {
+                const readChatId = normalizeOneBotExplicitChatTarget(effectiveArgs[0])
+                    ?? (chatId !== "__background__" && isValidCompositeChatId(chatId) ? chatId : undefined);
+                if (readChatId) {
+                    adapterResult = adapterResult.filter((item) => {
+                        if (!item || typeof item !== "object") return true;
+                        const rec = item as Record<string, unknown>;
+                        const msgId = normalizeOutboundMessageId(rec.message_id ?? rec.real_id);
+                        return !(msgId && isMessageRecalled(readChatId, msgId));
+                    });
+                }
+            } else if (method === "feishu.getHistory" && adapterResult && typeof adapterResult === "object" && !Array.isArray(adapterResult)) {
+                const readChatId = normalizeFeishuReadChatId(effectiveArgs[0]);
+                const rec = adapterResult as Record<string, unknown>;
+                if (Array.isArray(rec.items)) {
+                    adapterResult = {
+                        ...rec,
+                        items: rec.items.filter((item) => {
+                            if (!item || typeof item !== "object") return true;
+                            const itemRec = item as Record<string, unknown>;
+                            const msgId = normalizeOutboundMessageId(itemRec.messageId ?? itemRec.message_id, "feishu:");
+                            return !(msgId && isMessageRecalled(readChatId, msgId));
+                        }),
+                    };
+                }
+            }
             if (
                 polishResult.changed
                 && polishResult.polishedText !== undefined

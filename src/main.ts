@@ -11,6 +11,7 @@
  */
 
 import { NotificationCenter, type NotificationEvent } from "./event/notification-center.js";
+import { normalizeMessageRecalledEvent } from "./event/nc-event.js";
 import { ensureCompositeId, getRawId, getPlatform, getGroupModelKey } from "./core/chat-id.js";
 import { userGate } from "./adapter/user-gate.js";
 import { shouldDropInbound } from "./core/inbound-filter.js";
@@ -40,6 +41,7 @@ import {
 import { join, resolve, relative } from "node:path";
 import { readMessageMentions } from "./core/message-provenance.js";
 import { createLogger } from "./core/logger.js";
+import { startPromptWatcher, stopPromptWatcher } from "./core/prompt-loader.js";
 import { writeCrashReport } from "./core/crash-report.js";
 import { setGlobalTimezone, getGlobalTimezone } from "./core/timezone.js";
 import { TelegramAdapter } from "./adapter/telegram-adapter.js";
@@ -269,6 +271,7 @@ async function main(): Promise<void> {
 
     // ─── 初始化基础设施 ───
     ensureDataDirs();
+    startPromptWatcher();
 
     const appConfig = loadConfig();
 
@@ -488,7 +491,7 @@ async function main(): Promise<void> {
             appConfig.persona?.name ?? "赛博群友",
             stickerSendPolicy,
             {
-                hasMessage: (chatId, messageId) => memory.getMessageById(chatId, messageId) !== null,
+                hasMessage: (chatId, messageId) => memory.getMessageById(chatId, messageId, { includeRecalled: true }) !== null,
                 getMessageMeta: (chatId, messageId) => {
                     const msg = memory.getMessageById(chatId, messageId);
                     if (!msg) return null;
@@ -530,7 +533,7 @@ async function main(): Promise<void> {
 
     if (appConfig.feishu) {
         adapters.push(new FeishuAdapter(appConfig.feishu, nc, resolve(DATA_DIR), {
-            hasMessage: (chatId, messageId) => memory.getMessageById(chatId, messageId) !== null,
+            hasMessage: (chatId, messageId) => memory.getMessageById(chatId, messageId, { includeRecalled: true }) !== null,
         }));
     }
 
@@ -723,6 +726,45 @@ async function main(): Promise<void> {
     // Hook 2: 消息分发到 per-group GroupSubagent (Observer + RecordingPipeline)
     nc.onPush(event => {
         if (shuttingDown) return;
+
+        // ─── 消息撤回/删除事件：落盘标记 + 全链路取消待回复状态 ───
+        // 注意：必须放在 `if (!chatId) return` 之前，因为 Telegram 私聊/基础群删除更新不携带 channelId，
+        // 需要由 memory.markMessagesRecalled 从本地 message_log 反查所属会话。
+        const recalledEvent = normalizeMessageRecalledEvent(event);
+        if (recalledEvent) {
+            try {
+                const affected = memory.markMessagesRecalled({
+                    chatId: recalledEvent.chatId,
+                    messageIds: recalledEvent.messageIds,
+                    platform: recalledEvent.scene,
+                });
+                const idsByChat = new Map<string, Set<string>>();
+                for (const item of affected) {
+                    let set = idsByChat.get(item.chatId);
+                    if (!set) {
+                        set = new Set<string>();
+                        idsByChat.set(item.chatId, set);
+                    }
+                    set.add(item.messageId);
+                }
+                for (const [affectedChatId, recalledSet] of idsByChat) {
+                    directFastPath?.removeRecalledMessages(affectedChatId, recalledSet);
+                    postTaskWindows?.removeMessages(affectedChatId, recalledSet);
+                    accumulator?.removeRecalledMessages(affectedChatId, recalledSet);
+                    subagentManager.get(affectedChatId)?.onMessagesRecalled(recalledSet);
+                }
+                log.info("已处理消息撤回事件", {
+                    scene: recalledEvent.scene,
+                    explicitChatId: recalledEvent.chatId,
+                    messageIds: recalledEvent.messageIds,
+                    affectedChats: [...idsByChat.keys()],
+                });
+            } catch (err) {
+                log.warn("处理消息撤回状态清理失败", { error: String(err) });
+            }
+            return;
+        }
+
         const chatId = String(event.chatId ?? "");
         if (!chatId) return;
 
@@ -846,6 +888,14 @@ async function main(): Promise<void> {
             }]);
         } catch (err) {
             log.warn("即时消息落盘失败", { chatId, error: String(err) });
+        }
+
+        // 若撤回事件先于异步媒体下载完成（乱序到达），storeMessageBatch 已将其标记为 recalled = 1，
+        // 此处立即短路，避免已撤回消息进入 Observer、聚类或触发直达回复。
+        const incomingMessageId = String(event.messageId ?? event.id ?? "").trim();
+        if (incomingMessageId && memory.isMessageRecalled(chatId, incomingMessageId)) {
+            log.info("忽略已撤回的延迟到达消息", { chatId, messageId: incomingMessageId });
+            return;
         }
 
         // ─── chatTitle 持久化：被访问控制拦截的会话也要能在 Dashboard 中辨认 ───
@@ -1178,7 +1228,13 @@ async function main(): Promise<void> {
 
     function initializeCodeActExecutor(executor: CodeActExecutor, chatId: string): void {
         const currentConfig = loadConfig();
-        const persona = currentConfig.persona;
+        const personaProvider = () => {
+            const p = loadConfig().persona;
+            return {
+                name: p?.name ?? "赛博群友",
+                description: p?.description ?? "",
+            };
+        };
         const visionConfig = currentConfig.vision;
         const visionLlmConfig = currentConfig.llmRouting.vision
             ? resolveComponentProfiles("vision", currentConfig)
@@ -1216,7 +1272,7 @@ async function main(): Promise<void> {
         executor.setDependencies(
             sandboxPool,
             nc,
-            persona,
+            personaProvider,
             memory,
             visionConfig,
             buildDownloadFn(chatId),
@@ -1892,6 +1948,7 @@ async function main(): Promise<void> {
         // 释放 subagent（含 pipeline 计时器）
         subagentManager.dispose();
 
+        stopPromptWatcher();
         // 停止 dashboard / metrics 导出
         try {
             dashboardServer?.stop();

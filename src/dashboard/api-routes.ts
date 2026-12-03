@@ -40,6 +40,7 @@ import { getPlatform } from "../core/chat-id.js";
 import { releaseChatFromFilter, shouldDropInbound } from "../core/inbound-filter.js";
 import { resolveBackfillConfig } from "../adapter/backfill.js";
 import { extractAnimatedStickerFrames } from "../core/vision-processor.js";
+import { getCachedLLMPreviewImage } from "../core/llm-image-cache.js";
 import type { MainAgentGlobalState, SchedulerEvent, SessionDigestEntry } from "../subagent/types.js";
 import { createCronApi, createReminderApi } from "../meta-sandbox/meta-api/scheduler.js";
 import { createTodoApi } from "../meta-sandbox/meta-api/todo.js";
@@ -142,10 +143,56 @@ function parseStickerSearchTerms(raw: string): string[] {
     return candidates;
 }
 
+function readFileMagic(filePath: string, length = 12): Buffer | null {
+    try {
+        const fd = fs.openSync(filePath, "r");
+        try {
+            const header = Buffer.allocUnsafe(length);
+            const bytesRead = fs.readSync(fd, header, 0, length, 0);
+            return bytesRead > 0 ? header.subarray(0, bytesRead) : null;
+        } finally {
+            fs.closeSync(fd);
+        }
+    } catch {
+        return null;
+    }
+}
+
+function isWebmMagic(header: Buffer | null): boolean {
+    return !!header && header.length >= 4
+        && header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3;
+}
+
+function sniffImageContentType(filePath: string): string | null {
+    const header = readFileMagic(filePath, 12);
+    if (!header) return null;
+    if (header.length >= 8 && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) {
+        return "image/png";
+    }
+    if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+        return "image/jpeg";
+    }
+    if (header.length >= 6 && header.subarray(0, 4).toString("ascii") === "GIF8") {
+        return "image/gif";
+    }
+    if (
+        header.length >= 12
+        && header.subarray(0, 4).toString("ascii") === "RIFF"
+        && header.subarray(8, 12).toString("ascii") === "WEBP"
+    ) {
+        return "image/webp";
+    }
+    if (isWebmMagic(header)) {
+        return "video/webm";
+    }
+    return null;
+}
+
 function stickerFileKind(filePath?: string): "static" | "animated" | null {
     if (!filePath) return null;
     const lower = filePath.toLowerCase();
     if (lower.endsWith(".webm") || isTgsStickerFile(filePath)) return "animated";
+    if (lower.endsWith(".bin") && isWebmMagic(readFileMagic(filePath, 4))) return "animated";
     return "static";
 }
 
@@ -156,6 +203,9 @@ function stickerContentType(filePath: string): string {
     if (lower.endsWith(".gif")) return "image/gif";
     if (lower.endsWith(".webm")) return "video/webm";
     if (isTgsStickerFile(filePath)) return "application/x-tgsticker";
+    if (lower.endsWith(".bin")) {
+        return sniffImageContentType(filePath) ?? "image/webp";
+    }
     return "image/webp";
 }
 
@@ -1600,8 +1650,9 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
             : allStickers;
         // Dynamic sticker previews are rendered by /stickers/:id/image.
         const result = stickers.map(s => {
-            const filePath = deps.mediaDownloader?.getExistingPath(s.uniqueFileId);
-            const kind = stickerFileKind(filePath ?? undefined);
+            const rawPath = deps.mediaDownloader?.getExistingPath(s.uniqueFileId);
+            const filePath = rawPath && fs.existsSync(rawPath) ? rawPath : undefined;
+            const kind = stickerFileKind(filePath);
             return {
                 ...s,
                 hasImage: !!filePath,
@@ -1933,6 +1984,22 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 res.destroy();
             }
         });
+    });
+
+    router.get("/llm-logs/images/:imageId", (req, res) => {
+        const image = getCachedLLMPreviewImage(req.params.imageId);
+        if (!image) {
+            res.status(404).json({ error: "image preview not found or expired" });
+            return;
+        }
+        res.setHeader("Content-Type", image.mimeType);
+        res.setHeader("Content-Length", String(image.sizeBytes));
+        res.setHeader("Cache-Control", "private, max-age=86400, immutable");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        if (image.mimeType === "image/svg+xml") {
+            res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+        }
+        res.end(image.buffer);
     });
 
     router.get("/llm-logs/:callId", (req, res) => {

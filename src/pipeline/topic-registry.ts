@@ -221,6 +221,26 @@ export class TopicRegistry extends EventEmitter {
     }
 
     /**
+     * 从指定群组的活跃话题中移除已撤回的消息；若某话题仅由被撤回消息构成，则直接清除该空话题。
+     */
+    removeMessages(chatId: string, messageIds: ReadonlySet<string>): void {
+        if (messageIds.size === 0) return;
+        for (const [id, topic] of this.topics.entries()) {
+            if (topic.chatId !== chatId) continue;
+            const prevCount = topic.messageIds.length;
+            topic.messageIds = topic.messageIds.filter((mid) => !messageIds.has(mid));
+            topic.pendingMessages = topic.pendingMessages.filter((msg) => !messageIds.has(msg.id));
+            if (topic.messageIds.length !== prevCount) {
+                topic.messageCount = topic.messageIds.length;
+            }
+            if (topic.messageIds.length === 0 && topic.pendingMessages.length === 0 && topic.state !== "ARCHIVED") {
+                this.topics.delete(id);
+                log.info("移除仅含已撤回消息的空话题", { chatId, topicId: id, label: topic.label });
+            }
+        }
+    }
+
+    /**
      * 设置 Triage 结果
      */
     setDecision(topicId: string, decision: TriageDecision): void {

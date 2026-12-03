@@ -25,6 +25,7 @@ import { createLogger } from "./logger.js";
 import { createHash } from "node:crypto";
 import { sanitizePromptText } from "./text-safety.js";
 import { recordTokenCalibrationFromUsage } from "../memory-v2/token-calibration.js";
+import { cacheLLMPreviewDataUri, type LLMPreviewImageRef } from "./llm-image-cache.js";
 import { EventEmitter } from "node:events";
 
 // Provider 实现
@@ -61,8 +62,10 @@ export interface LLMCallEvent {
         role: string;
         contentPreview: string;
         imageCount: number;
-        /** 图片 URL 列表（base64 只保留前缀，URL 保留完整） */
+        /** 图片 URL 列表（base64 只保留摘要占位，HTTP URL 保留完整） */
         imageUrls?: string[];
+        /** 与 imageUrls 按下标对齐的图片预览缓存引用（base64 图片落入有界 LRU 缓存后提供 id） */
+        imagePreviews?: Array<LLMPreviewImageRef | null>;
     }>;
     /** 调用开始时间 */
     timestamp: string;
@@ -235,12 +238,28 @@ function stripInlineBase64DataUris(content: string): string {
 
 export function summarizeMessages(messages: ChatMessage[]): LLMCallEvent["messageSummaries"] {
     return messages.map(m => {
-        const imageUrls = (m.imageParts ?? []).map(img => sanitizeImageUrlForSummary(img.url));
+        const parts = m.imageParts ?? [];
+        const imageUrls: string[] = [];
+        const imagePreviews: Array<LLMPreviewImageRef | null> = [];
+        let hasPreviewRef = false;
+
+        for (const img of parts) {
+            const ref = cacheLLMPreviewDataUri(img.url);
+            if (ref) {
+                hasPreviewRef = true;
+                imagePreviews.push(ref);
+            } else {
+                imagePreviews.push(null);
+            }
+            imageUrls.push(sanitizeImageUrlForSummary(img.url));
+        }
+
         return {
             role: m.role,
             contentPreview: typeof m.content === "string" ? stripInlineBase64DataUris(m.content) : m.content,
-            imageCount: m.imageParts?.length ?? 0,
+            imageCount: parts.length,
             imageUrls: imageUrls.length > 0 ? imageUrls : undefined,
+            ...(hasPreviewRef ? { imagePreviews } : {}),
         };
     });
 }
